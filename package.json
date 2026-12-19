@@ -5,14 +5,21 @@
   "type": "module",
   "description": "Local CLI and MCP bridge connecting Antigravity Desktop, Codex Desktop, and Gemini Web App (Brave CDP)",
   "bin": {
-    "gemini-web": "./bin/gemini-web.mjs"
+    "gemini-web": "./bin/gemini-web.mjs",
+    "tri-agent": "./bin/tri-agent.mjs",
+    "tri-agent-hubd": "./bin/tri-agent-hubd.mjs",
+    "tri-agent-mcp": "./bin/mcp-shim.mjs"
   },
   "scripts": {
-    "gemini": "node ./bin/gemini-web.mjs"
+    "gemini": "node ./bin/gemini-web.mjs",
+    "hub": "node ./bin/tri-agent-hubd.mjs",
+    "cli": "node ./bin/tri-agent.mjs"
   },
   "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
     "playwright-core": "^1.52.0",
     "turndown": "^7.2.0",
-    "turndown-plugin-gfm": "^1.0.2"
+    "turndown-plugin-gfm": "^1.0.2",
+    "zod": "^4.6.7"
   }
 }
