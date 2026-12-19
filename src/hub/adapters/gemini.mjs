@@ -28,8 +28,13 @@ export class GeminiAdapter {
     }
   }
 
-  _enqueue(fn) {
+  _enqueue(fn, signal = null) {
     const run = this.queue.then(async () => {
+      if (signal?.aborted) {
+        const err = new Error('Gemini job cancelled before starting.');
+        err.code = 'CANCELLED';
+        throw err;
+      }
       this.activeJobs++;
       try {
         return await fn();
@@ -50,6 +55,8 @@ export class GeminiAdapter {
     attachments = [],
     name = null,
     timeoutMs = null,
+    signal = null,
+    onProgress = null,
   }) {
     return this._enqueue(async () => {
       const effectiveTimeout = timeoutMs || (deepResearch ? 25 * 60 * 1000 : 10 * 60 * 1000);
@@ -63,6 +70,8 @@ export class GeminiAdapter {
         deepResearch: Boolean(deepResearch),
         timeoutMs: effectiveTimeout,
         headless: true,
+        signal,
+        onProgress,
       });
 
       const nativeId = res.threadId || res.url || threadId;
@@ -83,7 +92,7 @@ export class GeminiAdapter {
         thinkingLevel: res.thinkingLevel || thinkingLevel || null,
         replyMarkdown: res.replyMarkdown || res.reply || '',
       };
-    });
+    }, signal);
   }
 
   async listThreads({ limit = 20, remote = false } = {}) {
@@ -100,12 +109,26 @@ export class GeminiAdapter {
 
   async readThread({ threadId, lastN = 10 }) {
     const res = await readThread({ thread: threadId, limit: lastN, headless: true });
+    let markdown = res.markdown || res.replyMarkdown || '';
+    if (!markdown && Array.isArray(res.messages)) {
+      const title = res.title || res.name || threadId;
+      const lines = [`# Gemini Thread: ${title}\n`];
+      if (res.url) lines.push(`URL: ${res.url}\n`);
+      for (const m of res.messages) {
+        const role = (m.role || 'unknown').toUpperCase();
+        const body = m.content || m.text || '';
+        lines.push(`### ${role}\n${body}\n`);
+        if (m.thoughts) lines.push(`<details><summary>Thoughts</summary>\n\n${m.thoughts}\n\n</details>\n`);
+      }
+      markdown = lines.join('\n').trim();
+    }
     return {
       target: 'gemini',
       threadId: res.threadId || threadId,
       title: res.title || res.name || threadId,
       url: res.url || null,
-      markdown: res.markdown || res.replyMarkdown || JSON.stringify(res, null, 2),
+      totalMessages: res.totalMessages ?? null,
+      markdown: markdown || JSON.stringify(res, null, 2),
     };
   }
 

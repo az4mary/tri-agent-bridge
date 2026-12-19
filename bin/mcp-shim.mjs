@@ -63,17 +63,19 @@ server.tool(
 
 server.tool(
   'agent_run',
-  'Start or continue a turn on codex, antigravity, or gemini. Fast turns return completed inline; long turns return status="running" with jobId for job_poll.',
+  'Start or continue a turn on codex, antigravity, or gemini. Fast turns return completed inline; long turns return status="running" with jobId for job_poll. Antigravity exact model IDs include gemini-4-neon-{low,medium,high,xhigh}, gemini-4-carbon-*, gemini-4-hydrogen-*, gemini-helium-*, gemini-3.5-flash-lite, gemini-3.8-flash-tiered, claude-{opus,sonnet}-5-5-*.',
   {
     target: z.enum(['codex', 'antigravity', 'gemini']),
     prompt: z.string().min(1),
     threadId: z.string().optional(),
+    projectId: z.string().optional(),
     cwd: z.string().optional(),
     model: z.string().optional(),
     thinkingLevel: z.enum(['low', 'medium', 'high']).optional(),
     deepResearch: z.boolean().optional(),
     attachments: z.array(z.string()).optional(),
     allowWrite: z.boolean().optional().default(false),
+    readOnlyPrefix: z.boolean().optional().default(true),
     allowSelf: z.boolean().optional().default(false),
     waitMs: z.number().int().min(0).max(45000).optional().default(25000),
     trace: z

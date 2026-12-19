@@ -20,6 +20,32 @@ function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
+function throwIfAborted(signal) {
+  if (signal?.aborted) {
+    const err = new Error('Gemini job cancelled by caller.');
+    err.code = 'CANCELLED';
+    throw err;
+  }
+}
+
+function sleepAbortable(ms, signal) {
+  if (!signal) return sleep(ms);
+  if (signal.aborted) {
+    return Promise.reject(Object.assign(new Error('Gemini job cancelled by caller.'), { code: 'CANCELLED' }));
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(Object.assign(new Error('Gemini job cancelled by caller.'), { code: 'CANCELLED' }));
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 async function saveDebugScreenshot(page, label) {
   try {
     const file = path.join(getDebugDir(), `${label}-${Date.now()}.png`);
@@ -240,7 +266,12 @@ async function selectModelMode(page, requestedModel, thinkingLevel = null) {
 
   if (requestedModel) {
     const target = requestedModel.trim().toLowerCase();
-    if (!activeModel || !activeModel.toLowerCase().includes(target)) {
+    const combinedWanted =
+      thinkingLevel && activeModel
+        ? activeModel.toLowerCase().includes(target) &&
+          activeModel.toLowerCase().includes(thinkingLevel.trim().toLowerCase())
+        : false;
+    if (!combinedWanted && (!activeModel || !activeModel.toLowerCase().includes(target))) {
       await openPicker();
       const menuItems = page.locator(
         '.cdk-overlay-pane gem-menu-item[role="menuitemradio"], .cdk-overlay-pane [role="menuitemradio"], .cdk-overlay-pane [role="menuitem"], .mat-mdc-menu-panel button'
@@ -248,6 +279,26 @@ async function selectModelMode(page, requestedModel, thinkingLevel = null) {
       const count = await menuItems.count();
       const seen = [];
       let matched = false;
+      const tlTarget = thinkingLevel ? thinkingLevel.trim().toLowerCase() : null;
+
+      // Prefer an exact "<model> <thinkingLevel>" flat option if present
+      if (tlTarget) {
+        for (let i = 0; i < count; i++) {
+          const item = menuItems.nth(i);
+          if (!(await item.isVisible().catch(() => false))) continue;
+          const text = ((await item.innerText().catch(() => '')) || '').replace(/\s+/g, ' ').trim();
+          if (!text || /^Thinking level$/i.test(text)) continue;
+          const lower = text.toLowerCase();
+          if (lower.includes(target) && lower.includes(tlTarget)) {
+            await item.click();
+            await sleep(550);
+            changed = true;
+            matched = true;
+            activeModel = await readActiveModel(page);
+            return { changed, activeModel, thinkingLevel };
+          }
+        }
+      }
 
       for (let i = 0; i < count; i++) {
         const item = menuItems.nth(i);
@@ -276,38 +327,103 @@ async function selectModelMode(page, requestedModel, thinkingLevel = null) {
   let selectedThinkingLevel = null;
   if (thinkingLevel) {
     const tlTarget = thinkingLevel.trim().toLowerCase();
+    const modelTarget = requestedModel ? requestedModel.trim().toLowerCase() : null;
+    if (
+      activeModel &&
+      activeModel.toLowerCase().includes(tlTarget) &&
+      (!modelTarget || activeModel.toLowerCase().includes(modelTarget))
+    ) {
+      return { changed, activeModel, thinkingLevel };
+    }
+
+    const optionSelectors = [
+      (p) =>
+        p
+          .locator(
+            '.cdk-overlay-pane gem-menu-item[role="menuitemradio"], .cdk-overlay-pane [role="menuitemradio"], .cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane button'
+          )
+          .filter({ hasText: new RegExp(`^${tlTarget}\\b|\\b${tlTarget}\\b`, 'i') })
+          .first(),
+    ];
+
     await openPicker();
-    const tlItem = await firstVisibleLocator(
-      page,
-      [(p) => p.locator('.cdk-overlay-pane gem-menu-item', { hasText: /Thinking level/i }).first()],
-      3000
-    );
-    if (!tlItem) {
-      await page.keyboard.press('Escape').catch(() => {});
-    } else {
-      await tlItem.hover();
-      await sleep(550);
-      const option = await firstVisibleLocator(
+
+    // First check if a direct flat option matching "<model> <level>" or "^<level>" is already visible
+    let option = null;
+    if (modelTarget) {
+      option = await firstVisibleLocator(
         page,
         [
           (p) =>
             p
-              .locator('.cdk-overlay-pane gem-menu-item[role="menuitemradio"], .cdk-overlay-pane [role="menuitemradio"]')
-              .filter({ hasText: new RegExp(`^${tlTarget}\\b`, 'i') })
+              .locator(
+                '.cdk-overlay-pane gem-menu-item[role="menuitemradio"], .cdk-overlay-pane [role="menuitemradio"], .cdk-overlay-pane [role="menuitem"]'
+              )
+              .filter({ hasText: new RegExp(modelTarget, 'i') })
+              .filter({ hasText: new RegExp(`\\b${tlTarget}\\b`, 'i') })
+              .first(),
+        ],
+        800
+      );
+    }
+
+    if (!option) {
+      const tlItem = await firstVisibleLocator(
+        page,
+        [
+          (p) =>
+            p
+              .locator(
+                '.cdk-overlay-pane gem-menu-item, .cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane [role="menuitemcheckbox"], .cdk-overlay-pane button'
+              )
+              .filter({ hasText: /Thinking level/i })
               .first(),
         ],
         3000
       );
-      if (option) {
-        await option.click();
+      if (tlItem) {
+        await tlItem.hover();
         await sleep(500);
-        selectedThinkingLevel = thinkingLevel;
-        changed = true;
-        activeModel = await readActiveModel(page);
+        option = await firstVisibleLocator(page, optionSelectors, 1800);
+        if (!option) {
+          // Existing threads sometimes need click or ArrowRight to expand the Thinking level submenu
+          await tlItem.click().catch(() => {});
+          await sleep(450);
+          option = await firstVisibleLocator(page, optionSelectors, 1800);
+        }
+        if (!option) {
+          await tlItem.focus().catch(() => {});
+          await page.keyboard.press('ArrowRight').catch(() => {});
+          await sleep(450);
+          option = await firstVisibleLocator(page, optionSelectors, 1800);
+        }
       } else {
-        await page.keyboard.press('Escape').catch(() => {});
-        await page.keyboard.press('Escape').catch(() => {});
+        // No "Thinking level" submenu — check direct "^<level>" item in the open pane
+        option = await firstVisibleLocator(
+          page,
+          [
+            (p) =>
+              p
+                .locator(
+                  '.cdk-overlay-pane gem-menu-item[role="menuitemradio"], .cdk-overlay-pane [role="menuitemradio"]'
+                )
+                .filter({ hasText: new RegExp(`^${tlTarget}\\b`, 'i') })
+                .first(),
+          ],
+          1500
+        );
       }
+    }
+
+    if (option) {
+      await option.click();
+      await sleep(550);
+      selectedThinkingLevel = thinkingLevel;
+      changed = true;
+      activeModel = await readActiveModel(page);
+    } else {
+      await page.keyboard.press('Escape').catch(() => {});
+      await page.keyboard.press('Escape').catch(() => {});
     }
   }
 
@@ -687,15 +803,32 @@ async function extractLatestResponseRaw(page, { preferImmersive = false } = {}) 
   }, { preferImmersive });
 }
 
-async function waitForStandardReply(page, baselineCount, { timeoutMs = 420000, stabilityMs = 2000 } = {}) {
-  const deadline = Date.now() + timeoutMs;
+async function waitForStandardReply(
+  page,
+  baselineCount,
+  {
+    timeoutMs = 420000,
+    stabilityMs = 2000,
+    baselineUserCount = 0,
+    signal = null,
+    onProgress = null,
+  } = {}
+) {
+  const startedAt = Date.now();
+  const deadline = startedAt + timeoutMs;
   let sawStart = false;
   let lastSnapshot = '';
+  let lastProgressKey = '';
+  let lastProgressEmitAt = 0;
+  let lastActivityAt = startedAt;
   let stableSince = null;
+  let reloadAttempts = 0;
 
   while (Date.now() < deadline) {
+    throwIfAborted(signal);
     const generating = await isGenerating(page);
     const extracted = await extractLatestResponseRaw(page, { preferImmersive: false });
+    const userCount = await page.locator('user-query').count().catch(() => 0);
 
     if (generating || extracted.count > baselineCount) {
       sawStart = true;
@@ -704,6 +837,56 @@ async function waitForStandardReply(page, baselineCount, { timeoutMs = 420000, s
     const stillWorking = generating || extracted.isThinkingSpinner;
     const hasNewAnswer = extracted.count > baselineCount && extracted.answerText.length > 0;
     const snapshot = `${extracted.count}:${extracted.answerHtml.length}:${extracted.answerText.slice(-120)}`;
+    const activitySig = `${extracted.count}:${extracted.answerHtml.length}:${extracted.thoughtsHtml.length}`;
+
+    if (activitySig !== lastProgressKey) {
+      lastActivityAt = Date.now();
+      lastProgressKey = activitySig;
+    }
+
+    const now = Date.now();
+    if (onProgress && (now - lastProgressEmitAt >= 2000 || snapshot !== lastSnapshot)) {
+      lastProgressEmitAt = now;
+      onProgress({
+        phase: 'waiting-reply',
+        hasStopBtn: generating,
+        userCount,
+        baselineUserCount,
+        modelCount: extracted.count,
+        baselineCount,
+        partialLen: extracted.answerText.length,
+        isThinkingSpinner: extracted.isThinkingSpinner,
+        reloadAttempts,
+      });
+    }
+
+    // Safe silent SSE stall recovery: ONLY reload once userCount has persisted on a saved thread URL
+    if (
+      reloadAttempts < 1 &&
+      userCount > baselineUserCount &&
+      extracted.count <= baselineCount &&
+      extracted.answerText.length === 0 &&
+      !extracted.thoughtsHtml &&
+      !extracted.isThinkingSpinner &&
+      extractThreadIdFromUrl(page.url()) &&
+      now - lastActivityAt >= 120000
+    ) {
+      reloadAttempts++;
+      if (onProgress) {
+        onProgress({
+          phase: 'reloading-stalled',
+          hasStopBtn: generating,
+          userCount,
+          modelCount: extracted.count,
+          partialLen: 0,
+          reloadAttempts,
+        });
+      }
+      await page.reload({ waitUntil: 'domcontentloaded', timeout: 45000 }).catch(() => {});
+      await page.waitForSelector('user-query, model-response', { timeout: 15000 }).catch(() => {});
+      lastActivityAt = Date.now();
+      continue;
+    }
 
     if (sawStart && hasNewAnswer && !stillWorking) {
       if (snapshot === lastSnapshot) {
@@ -723,7 +906,7 @@ async function waitForStandardReply(page, baselineCount, { timeoutMs = 420000, s
       stableSince = null;
     }
 
-    await sleep(400);
+    await sleepAbortable(400, signal);
   }
 
   const screenshot = await saveDebugScreenshot(page, 'timeout-standard');
@@ -748,13 +931,19 @@ async function waitForStartResearchButton(page, timeoutMs = 120000) {
   );
 }
 
-async function waitForDeepResearchReport(page, baselineCount, { timeoutMs = 25 * 60 * 1000 } = {}) {
+async function waitForDeepResearchReport(
+  page,
+  baselineCount,
+  { timeoutMs = 25 * 60 * 1000, signal = null, onProgress = null } = {}
+) {
   const deadline = Date.now() + timeoutMs;
   let lastSnapshot = '';
+  let lastProgressEmitAt = 0;
   let stableSince = null;
   let sawActivity = false;
 
   while (Date.now() < deadline) {
+    throwIfAborted(signal);
     const generating = await isGenerating(page);
     const inProgressIndicator = await page
       .evaluate(() => {
@@ -773,6 +962,18 @@ async function waitForDeepResearchReport(page, baselineCount, { timeoutMs = 25 *
     const extracted = await extractLatestResponseRaw(page, { preferImmersive: true });
     if (generating || inProgressIndicator || extracted.source === 'immersive-panel') {
       sawActivity = true;
+    }
+
+    if (onProgress && Date.now() - lastProgressEmitAt >= 4000) {
+      lastProgressEmitAt = Date.now();
+      onProgress({
+        phase: 'waiting-deep-research',
+        hasStopBtn: generating,
+        modelCount: extracted.count,
+        baselineCount,
+        partialLen: extracted.answerText.length,
+        inProgressIndicator,
+      });
     }
 
     const readyCandidate =
@@ -798,7 +999,7 @@ async function waitForDeepResearchReport(page, baselineCount, { timeoutMs = 25 *
       stableSince = null;
     }
 
-    await sleep(1500);
+    await sleepAbortable(1500, signal);
   }
 
   const screenshot = await saveDebugScreenshot(page, 'timeout-deep-research');
@@ -937,18 +1138,27 @@ export async function sendMessage({
   includeThoughts = false,
   timeoutMs = null,
   headless = true,
+  signal = null,
+  onProgress = null,
 }) {
   if (!confirmResearch && (!prompt || !prompt.trim())) {
     throw new Error('Prompt is required unless --confirm-research is set.');
   }
+  throwIfAborted(signal);
 
   const startedAt = Date.now();
   const effectiveTimeout = timeoutMs || (deepResearch || confirmResearch ? 25 * 60 * 1000 : 420000);
+  const emit = (p) => {
+    if (onProgress) onProgress(p);
+  };
 
   return withBrowserLock(
     async () => {
+      throwIfAborted(signal);
+      emit({ phase: 'connecting' });
       const conn = await connectGeminiBrowser({ headless });
       try {
+        throwIfAborted(signal);
         let targetUrl = GEMINI_HOME;
         let existingMeta = null;
         const isNewChat = !thread;
@@ -960,8 +1170,10 @@ export async function sendMessage({
           targetUrl = buildGemUrl(gem);
         }
 
+        emit({ phase: 'navigating', targetUrl });
         const { page, promptBox } = await navigateToGemini(conn.context, targetUrl, { isNewChat });
         const initialUrl = page.url();
+        throwIfAborted(signal);
 
         if (confirmResearch) {
           const baselineCount = await page.locator('model-response').count();
@@ -972,6 +1184,8 @@ export async function sendMessage({
           await startBtn.click();
           const report = await waitForDeepResearchReport(page, baselineCount, {
             timeoutMs: effectiveTimeout,
+            signal,
+            onProgress,
           });
           const finalUrl = page.url();
           const threadId = extractThreadIdFromUrl(finalUrl) || existingMeta?.threadId;
@@ -986,6 +1200,7 @@ export async function sendMessage({
             gem: existingMeta?.gem || extractGemIdFromUrl(finalUrl),
             lastTurnCount: report.count,
           });
+          emit({ phase: 'done', modelCount: report.count });
           return {
             ok: true,
             mode: 'deep-research',
@@ -1001,6 +1216,7 @@ export async function sendMessage({
 
         let modelSelection = { changed: false, activeModel: await readActiveModel(page) };
         if (model || thinkingLevel) {
+          emit({ phase: 'selecting-model', requestedModel: model, thinkingLevel });
           modelSelection = await selectModelMode(page, model, thinkingLevel);
         }
 
@@ -1008,11 +1224,15 @@ export async function sendMessage({
           await activateDeepResearch(page);
         }
 
+        if (attach.length > 0) emit({ phase: 'attaching', count: attach.length });
         const attachedFiles = await attachFiles(page, attach);
         const baselineCount = await page.locator('model-response').count();
+        const baselineUserCount = await page.locator('user-query').count().catch(() => 0);
 
         // Re-locate prompt box in case switching mode or enabling Deep Research re-rendered the composer
         const freshPromptBox = (await firstVisibleLocator(page, PROMPT_SELECTORS, 6000)) || promptBox;
+        throwIfAborted(signal);
+        emit({ phase: 'sending', baselineCount, baselineUserCount });
         await enterPromptAndSend(page, freshPromptBox, prompt);
 
         // Wait for URL to settle into /app/<id> or /gem/<gem>/<id> on new threads
@@ -1025,23 +1245,37 @@ export async function sendMessage({
           mode = planOnly ? 'deep-research-plan' : 'deep-research';
           const startBtn = await waitForStartResearchButton(page, 120000);
           if (planOnly) {
-            extracted = await waitForStandardReply(page, baselineCount, { timeoutMs: 60000 });
+            extracted = await waitForStandardReply(page, baselineCount, {
+              timeoutMs: 60000,
+              baselineUserCount,
+              signal,
+              onProgress,
+            });
           } else if (startBtn) {
             await startBtn.click();
             extracted = await waitForDeepResearchReport(page, baselineCount, {
               timeoutMs: effectiveTimeout,
+              signal,
+              onProgress,
             });
           } else {
             // Some queries jump straight into research without a confirmation card
             extracted = await waitForDeepResearchReport(page, baselineCount, {
               timeoutMs: effectiveTimeout,
+              signal,
+              onProgress,
             });
           }
         } else {
           extracted = await waitForStandardReply(page, baselineCount, {
             timeoutMs: effectiveTimeout,
+            baselineUserCount,
+            signal,
+            onProgress,
           });
         }
+
+        emit({ phase: 'extracting', modelCount: extracted.count });
 
         // Re-check page.url() AFTER reply finishes so long thinking turns still capture /app/<chatId>
         let finalUrl = page.url();

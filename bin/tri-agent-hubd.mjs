@@ -94,6 +94,7 @@ function serializeJob(job) {
     traceId: job.traceId,
     createdAt: job.createdAt,
     updatedAt: job.updatedAt,
+    progress: job.progress || undefined,
     result: job.status === 'completed' ? job.result : undefined,
     error: job.status === 'failed' || job.status === 'cancelled' ? job.error : undefined,
     code: job.code || undefined,
@@ -255,6 +256,7 @@ const server = http.createServer(async (req, res) => {
         result: null,
         error: null,
         code: null,
+        progress: null,
         abortController: ac,
         waiters: new Set(),
       };
@@ -266,6 +268,12 @@ const server = http.createServer(async (req, res) => {
         job.updatedAt = new Date().toISOString();
       };
 
+      const onProgress = (prog) => {
+        if (!prog || typeof prog !== 'object') return;
+        job.progress = { ...prog, at: new Date().toISOString() };
+        job.updatedAt = job.progress.at;
+      };
+
       const runPromise = (async () => {
         try {
           let result;
@@ -273,8 +281,10 @@ const server = http.createServer(async (req, res) => {
             result = await antigravity.runTurn({
               prompt: stampedPrompt,
               threadId: body.threadId || null,
+              projectId: body.projectId || null,
               model: body.model || null,
               allowWrite: writeCheck.allowed,
+              readOnlyPrefix: body.readOnlyPrefix !== false,
               signal: ac.signal,
               onStarted,
             });
@@ -298,6 +308,8 @@ const server = http.createServer(async (req, res) => {
               deepResearch: Boolean(body.deepResearch),
               attachments: body.attachments || [],
               name: body.name || null,
+              signal: ac.signal,
+              onProgress,
             });
           }
 

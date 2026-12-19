@@ -70,11 +70,14 @@ try {
       target,
       prompt,
       threadId: flags.thread || undefined,
+      projectId: flags.project || undefined,
       cwd: flags.cwd || undefined,
       model: flags.model || undefined,
       thinkingLevel: flags.thinking || undefined,
       deepResearch: Boolean(flags['deep-research']),
+      attachments: flags.attach ? [flags.attach] : undefined,
       allowWrite: Boolean(flags['allow-write']),
+      readOnlyPrefix: flags['no-readonly-prefix'] ? false : true,
       waitMs,
     };
     print(

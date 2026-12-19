@@ -110,6 +110,11 @@ export class AntigravityAdapter {
       defaultProjectId: this.lease?.defaultProjectId || null,
       leaseAgeMs: this.lease ? now - this.lease.updatedAt : null,
       pid: this.lease?.pid || null,
+      ...(active
+        ? {}
+        : {
+            hint: 'No fresh in-memory lease. Antigravity does not inject LS env vars into MCP plugin child processes; run "tri-agent lease" from an Antigravity shell to connect.',
+          }),
     };
   }
 
@@ -217,11 +222,45 @@ export class AntigravityAdapter {
     }
   }
 
+  async _extractSubagentIds(conversationId) {
+    const appDataDir = this.lease?.appDataDir || getDefaultAppDataDir();
+    const compactPath = path.join(
+      appDataDir,
+      'brain',
+      conversationId,
+      '.system_generated',
+      'logs',
+      'transcript.jsonl'
+    );
+    let raw = '';
+    try {
+      raw = await readFileWithRetry(compactPath, 2);
+    } catch {
+      return [];
+    }
+    const ids = new Set();
+    const patterns = [
+      /"conversationId"\s*:\s*"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"/gi,
+      /conversationId\\?"\s*:\s*\\?"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/gi,
+      /\bconversationId:\s*([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/gi,
+    ];
+    for (const re of patterns) {
+      let m;
+      while ((m = re.exec(raw)) !== null) {
+        const id = m[1].toLowerCase();
+        if (id !== conversationId.toLowerCase()) ids.add(id);
+      }
+    }
+    return [...ids];
+  }
+
   async runTurn({
     prompt,
     threadId = null,
+    projectId = null,
     model = null,
     allowWrite = false,
+    readOnlyPrefix = true,
     signal = null,
     onStarted = null,
   }) {
@@ -232,7 +271,7 @@ export class AntigravityAdapter {
     let title = prompt.slice(0, 60).replace(/\s+/g, ' ').trim();
     const tags = ['tri-agent'];
 
-    if (!allowWrite) {
+    if (!allowWrite && readOnlyPrefix !== false) {
       effectivePrompt =
         '[READ-ONLY MODE: Do not edit, create, or delete files, and do not run mutating shell commands unless strictly needed for read-only inspection.]\n\n' +
         effectivePrompt;
@@ -272,8 +311,9 @@ export class AntigravityAdapter {
       model: model || 'flash',
       prompt: [{ text: effectivePrompt }],
     };
-    if (lease.defaultProjectId) {
-      createBody.projectId = lease.defaultProjectId;
+    const effectiveProjectId = projectId || lease.defaultProjectId;
+    if (effectiveProjectId && effectiveProjectId !== 'outside-of-project') {
+      createBody.projectId = effectiveProjectId;
     }
 
     const createRes = await this._call('CreateConversation', createBody);
@@ -302,9 +342,10 @@ export class AntigravityAdapter {
       onStarted({ threadId: regEntry.id, nativeId: convId });
     }
 
-    // Poll GetConversation until idle (exponential backoff 500ms -> 2000ms)
+    // Poll GetConversation until parent AND any spawned child subagents are idle
     let delayMs = 500;
     const deadline = Date.now() + 10 * 60 * 1000;
+    const idleSubagents = new Set();
     while (Date.now() < deadline) {
       if (signal?.aborted) {
         throw new Error('Antigravity job cancelled by caller.');
@@ -315,7 +356,27 @@ export class AntigravityAdapter {
       const statusRes = await this._call('GetConversation', { conversationId: convId });
       const runState = statusRes?.state?.runState || statusRes?.conversation?.state?.runState;
       if (runState && runState !== 'RUN_STATE_RUNNING') {
-        break;
+        // Check if parent spawned any child subagents that are still running
+        const childIds = await this._extractSubagentIds(convId);
+        let childRunning = false;
+        for (const childId of childIds) {
+          if (idleSubagents.has(childId)) continue;
+          try {
+            const childStatus = await this._call('GetConversation', { conversationId: childId });
+            const childState = childStatus?.state?.runState || childStatus?.conversation?.state?.runState;
+            if (childState === 'RUN_STATE_RUNNING') {
+              childRunning = true;
+            } else {
+              idleSubagents.add(childId);
+            }
+          } catch {
+            // Child might not be readable or already gone; don't wedge polling forever
+            idleSubagents.add(childId);
+          }
+        }
+        if (!childRunning) {
+          break;
+        }
       }
     }
 
