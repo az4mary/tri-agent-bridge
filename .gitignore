@@ -1,0 +1,23 @@
+# Dependencies
+node_modules/
+
+# Secrets, tokens & credentials
+.env
+.env.*
+*.key
+*.pem
+*secret*
+*cookies*
+auth.json
+
+# Browser profiles & runtime data
+brave-gemini-profile/
+*-profile/
+brave-cdp.json
+gemini-browser.lock
+
+# Logs, debug artifacts & temp files
+*.log
+debug/
+tmp/
+scripts/

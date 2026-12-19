@@ -1,0 +1,1250 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { connectGeminiBrowser } from './browser.mjs';
+import { htmlToMarkdown } from './markdown.mjs';
+import { getDebugDir } from './paths.mjs';
+import {
+  buildGemUrl,
+  extractGemIdFromUrl,
+  extractThreadIdFromUrl,
+  loadThreads,
+  resolveThreadTarget,
+  saveThread,
+  withBrowserLock,
+} from './store.mjs';
+
+const GEMINI_HOME = 'https://gemini.google.com/app';
+const GEMINI_GEMS_URL = 'https://gemini.google.com/gems/view';
+
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+async function saveDebugScreenshot(page, label) {
+  try {
+    const file = path.join(getDebugDir(), `${label}-${Date.now()}.png`);
+    await page.screenshot({ path: file, fullPage: false });
+    return file;
+  } catch {
+    return null;
+  }
+}
+
+async function firstVisibleLocator(page, selectors, timeoutMs = 4000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    for (const sel of selectors) {
+      try {
+        const loc = typeof sel === 'function' ? sel(page) : page.locator(sel).first();
+        if ((await loc.count()) > 0 && (await loc.isVisible())) {
+          return loc;
+        }
+      } catch {
+        // continue
+      }
+    }
+    await sleep(150);
+  }
+  return null;
+}
+
+const PROMPT_SELECTORS = [
+  (p) => p.getByRole('textbox', { name: /enter a prompt|ask gemini|what do you want to research/i }).first(),
+  'rich-textarea .ql-editor[contenteditable="true"]',
+  'rich-textarea div[contenteditable="true"]',
+  'div.ql-editor[contenteditable="true"]',
+  'div[role="textbox"][contenteditable="true"]',
+];
+
+const SEND_SELECTORS = [
+  'button[aria-label*="Send message" i]',
+  'button[aria-label="Send" i]',
+  'button.send-button',
+  'button:has(mat-icon[fonticon="send"])',
+  'button[aria-label*="Send" i]',
+];
+
+const STOP_SELECTORS = [
+  'button[aria-label*="Stop response" i]',
+  'button[aria-label*="Stop generating" i]',
+  'button[aria-label="Stop" i]',
+  'button.stop-button',
+  'button:has(mat-icon[fonticon="stop"])',
+  'button:has(.stop-icon)',
+];
+
+async function checkAuthState(page) {
+  const url = page.url();
+  if (/accounts\.google\.com|consent\.google\.com|google\.com\/sorry/i.test(url)) {
+    return {
+      authenticated: false,
+      code: 'AUTH_REQUIRED',
+      url,
+      reason: `Redirected to ${url}. Run "gemini-web login" to sign in interactively in Brave.`,
+    };
+  }
+
+  // Wait for SPA hydration (either prompt box or sign-in wall)
+  const promptBox = await firstVisibleLocator(page, PROMPT_SELECTORS, 12000);
+
+  // IMPORTANT: Late-2026 gemini.google.com renders a guest prompt box even when signed out!
+  // Always inspect for explicit Sign-In buttons / guest banners / challenges BEFORE declaring authenticated.
+  const diag = await page
+    .evaluate(() => {
+      const text = (document.body?.innerText || '').slice(0, 3000);
+      const visibleSignInEl = Array.from(
+        document.querySelectorAll('a, button, [role="button"]')
+      ).find((el) => {
+        const r = el.getBoundingClientRect();
+        if (r.width === 0 || r.height === 0) return false;
+        const label = ((el.innerText || el.getAttribute('aria-label') || '').trim());
+        const href = el.getAttribute('href') || '';
+        return /^Sign in$/i.test(label) || /accounts\.google\.com\/(ServiceLogin|v3\/signin)/i.test(href);
+      });
+      const hasSignInBanner = /Sign in to save activity/i.test(text);
+      const hasAccountAvatar = !!document.querySelector(
+        'a[aria-label*="Google Account" i], button[aria-label*="Google Account" i], img[src*="googleusercontent.com"]'
+      );
+      const hasCaptcha = /unusual traffic|verify you are human|captcha|not a robot/i.test(text);
+      return {
+        title: document.title,
+        hasVisibleSignIn: !!visibleSignInEl,
+        hasSignInBanner,
+        hasAccountAvatar,
+        hasCaptcha,
+        snippet: text.slice(0, 400),
+      };
+    })
+    .catch(() => ({
+      title: '',
+      hasVisibleSignIn: false,
+      hasSignInBanner: false,
+      hasAccountAvatar: false,
+      hasCaptcha: false,
+      snippet: '',
+    }));
+
+  if (diag.hasCaptcha) {
+    return {
+      authenticated: false,
+      code: 'CHALLENGE_DETECTED',
+      url: page.url(),
+      reason:
+        'Google presented a verification/challenge page. Never auto-bypass; run "gemini-web login" to verify manually in Brave.',
+      diag,
+    };
+  }
+
+  if (diag.hasVisibleSignIn || diag.hasSignInBanner) {
+    return {
+      authenticated: false,
+      code: 'AUTH_REQUIRED',
+      url: page.url(),
+      reason:
+        'Gemini Web is in signed-out guest mode ("Sign in" button detected). Run "gemini-web login --wait" to sign into your Google account in the dedicated Brave profile.',
+      diag,
+    };
+  }
+
+  if (promptBox) {
+    return { authenticated: true, url: page.url(), promptBox, diag };
+  }
+
+  return {
+    authenticated: false,
+    code: 'UI_NOT_READY',
+    url: page.url(),
+    reason: `Gemini prompt input did not become visible on ${page.url()}.`,
+    diag,
+  };
+}
+
+async function getOrOpenPage(context, targetUrl, { isNewChat = false } = {}) {
+  const pages = context.pages();
+  // ONLY skip navigation when resuming a specific existing thread URL (never for a brand-new /app or /gem chat!)
+  if (!isNewChat && targetUrl) {
+    const normalizedTarget = targetUrl.replace(/\/+$/, '');
+    for (const p of pages) {
+      if (!p.isClosed() && p.url().replace(/\/+$/, '') === normalizedTarget) {
+        return { page: p, alreadyOnUrl: true };
+      }
+    }
+  }
+  // Reuse any existing gemini.google.com tab or about:blank tab so we don't leak tabs
+  for (const p of pages) {
+    if (!p.isClosed() && (/gemini\.google\.com/i.test(p.url()) || p.url() === 'about:blank')) {
+      return { page: p, alreadyOnUrl: false };
+    }
+  }
+  const page = await context.newPage();
+  return { page, alreadyOnUrl: false };
+}
+
+async function navigateToGemini(context, targetUrl, { isNewChat = false } = {}) {
+  const { page, alreadyOnUrl } = await getOrOpenPage(context, targetUrl, { isNewChat });
+  page.setDefaultTimeout(30000);
+  if (!alreadyOnUrl) {
+    await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
+  }
+  const auth = await checkAuthState(page);
+  if (!auth.authenticated) {
+    const screenshot = await saveDebugScreenshot(page, 'auth-check');
+    const err = new Error(auth.reason);
+    err.code = auth.code;
+    err.details = { ...auth, screenshot };
+    throw err;
+  }
+  // Wait briefly for mode switcher / controls to hydrate
+  await page.waitForSelector('button[data-test-id="bard-mode-menu-button"]', { timeout: 12000 }).catch(() => {});
+
+  // If starting a brand-new chat, verify we are not sitting on an old conversation with existing turns
+  if (isNewChat && targetUrl === GEMINI_HOME) {
+    const existingResponses = await page.locator('model-response').count().catch(() => 0);
+    if (existingResponses > 0) {
+      const newChatBtn = await firstVisibleLocator(page, ['a[href="/app"]', 'a[aria-label="New chat"]'], 3000);
+      if (newChatBtn) {
+        await newChatBtn.click();
+        await sleep(1000);
+      } else {
+        await page.goto(`${GEMINI_HOME}?new=${Date.now()}`, { waitUntil: 'domcontentloaded', timeout: 45000 });
+        await page.waitForSelector('rich-textarea .ql-editor[contenteditable="true"]', { timeout: 15000 }).catch(() => {});
+      }
+    }
+  }
+
+  return { page, promptBox: auth.promptBox };
+}
+
+async function selectModelMode(page, requestedModel, thinkingLevel = null) {
+  let changed = false;
+  let activeModel = await readActiveModel(page);
+
+  const openPicker = async () => {
+    const trigger = await firstVisibleLocator(
+      page,
+      [
+        'button[data-test-id="bard-mode-menu-button"]',
+        'bard-mode-switcher button',
+        'button[aria-label*="Open mode picker" i]',
+        (p) => p.locator('button').filter({ hasText: /^(Auto|Helium|Neon|Carbon|Fast|Thinking|Pro|Flash)/i }).first(),
+      ],
+      15000
+    );
+    if (!trigger) {
+      throw new Error(`Could not locate model switcher button.`);
+    }
+    await trigger.click();
+    await sleep(450);
+    return trigger;
+  };
+
+  if (requestedModel) {
+    const target = requestedModel.trim().toLowerCase();
+    if (!activeModel || !activeModel.toLowerCase().includes(target)) {
+      await openPicker();
+      const menuItems = page.locator(
+        '.cdk-overlay-pane gem-menu-item[role="menuitemradio"], .cdk-overlay-pane [role="menuitemradio"], .cdk-overlay-pane [role="menuitem"], .mat-mdc-menu-panel button'
+      );
+      const count = await menuItems.count();
+      const seen = [];
+      let matched = false;
+
+      for (let i = 0; i < count; i++) {
+        const item = menuItems.nth(i);
+        if (!(await item.isVisible().catch(() => false))) continue;
+        const text = ((await item.innerText().catch(() => '')) || '').replace(/\s+/g, ' ').trim();
+        if (!text || /^Thinking level$/i.test(text)) continue;
+        seen.push(text);
+        if (text.toLowerCase().includes(target)) {
+          await item.click();
+          await sleep(550);
+          changed = true;
+          matched = true;
+          activeModel = await readActiveModel(page);
+          break;
+        }
+      }
+      if (!matched) {
+        await page.keyboard.press('Escape').catch(() => {});
+        throw new Error(
+          `Model "${requestedModel}" not found in switcher menu. Available options seen: ${seen.join(' | ') || '(none)'}`
+        );
+      }
+    }
+  }
+
+  let selectedThinkingLevel = null;
+  if (thinkingLevel) {
+    const tlTarget = thinkingLevel.trim().toLowerCase();
+    await openPicker();
+    const tlItem = await firstVisibleLocator(
+      page,
+      [(p) => p.locator('.cdk-overlay-pane gem-menu-item', { hasText: /Thinking level/i }).first()],
+      3000
+    );
+    if (!tlItem) {
+      await page.keyboard.press('Escape').catch(() => {});
+    } else {
+      await tlItem.hover();
+      await sleep(550);
+      const option = await firstVisibleLocator(
+        page,
+        [
+          (p) =>
+            p
+              .locator('.cdk-overlay-pane gem-menu-item[role="menuitemradio"], .cdk-overlay-pane [role="menuitemradio"]')
+              .filter({ hasText: new RegExp(`^${tlTarget}\\b`, 'i') })
+              .first(),
+        ],
+        3000
+      );
+      if (option) {
+        await option.click();
+        await sleep(500);
+        selectedThinkingLevel = thinkingLevel;
+        changed = true;
+        activeModel = await readActiveModel(page);
+      } else {
+        await page.keyboard.press('Escape').catch(() => {});
+        await page.keyboard.press('Escape').catch(() => {});
+      }
+    }
+  }
+
+  return { changed, activeModel, thinkingLevel: selectedThinkingLevel };
+}
+
+async function readActiveModel(page) {
+  return page
+    .evaluate(() => {
+      const btn =
+        document.querySelector('button[data-test-id="bard-mode-menu-button"]') ||
+        document.querySelector('bard-mode-switcher button') ||
+        document.querySelector('bard-mode-switcher');
+      if (!btn) return null;
+      return (btn.innerText || '').replace(/\s+/g, ' ').trim() || null;
+    })
+    .catch(() => null);
+}
+
+async function activateDeepResearch(page) {
+  // Check if Deep Research chip/pill is already active in prompt bar
+  const alreadyActive = await page
+    .evaluate(() => {
+      const els = Array.from(document.querySelectorAll('button, [role="button"], [aria-pressed="true"], mat-chip'));
+      return els.some((el) => {
+        const r = el.getBoundingClientRect();
+        if (r.width === 0 || r.height === 0) return false;
+        const txt = (el.innerText || el.getAttribute('aria-label') || '').toLowerCase();
+        return (
+          txt.includes('deep research') &&
+          (el.getAttribute('aria-pressed') === 'true' ||
+            txt.includes('deselect') ||
+            txt.includes('remove') ||
+            !!el.closest('[class*="selected"], [class*="active"], mat-chip'))
+        );
+      });
+    })
+    .catch(() => false);
+
+  if (alreadyActive) return { activated: true, alreadyActive: true };
+
+  // 2026 UI: Open "Upload & tools" (+) menu -> hover "More tools" -> click "Deep research"
+  const plusBtn = await firstVisibleLocator(
+    page,
+    [
+      'button[aria-label="Upload & tools"]',
+      'button[aria-label*="Upload & tools" i]',
+      'toolbox-drawer button',
+      (p) => p.getByRole('button', { name: /Tools/i }).first(),
+    ],
+    5000
+  );
+
+  if (!plusBtn) {
+    throw new Error('Could not find "Upload & tools" (+) button in Gemini prompt bar.');
+  }
+
+  await plusBtn.click();
+  await sleep(450);
+
+  // Check if "Deep research" is immediately visible in pane 0
+  let drOption = await firstVisibleLocator(
+    page,
+    [
+      (p) => p.locator('.cdk-overlay-pane gem-menu-item', { hasText: /Deep research/i }).first(),
+      (p) => p.getByRole('menuitemcheckbox', { name: /Deep research/i }).first(),
+      (p) => p.getByRole('menuitem', { name: /Deep research/i }).first(),
+    ],
+    800
+  );
+
+  if (!drOption) {
+    // Hover "More tools" to expand submenu pane
+    const moreTools = await firstVisibleLocator(
+      page,
+      [
+        (p) => p.locator('.cdk-overlay-pane gem-menu-item', { hasText: /More tools/i }).first(),
+        (p) => p.getByRole('menuitem', { name: /More tools/i }).first(),
+      ],
+      3000
+    );
+    if (!moreTools) {
+      await page.keyboard.press('Escape').catch(() => {});
+      throw new Error('Opened "Upload & tools" menu, but neither "Deep research" nor "More tools" was found.');
+    }
+    await moreTools.hover();
+    await sleep(600);
+
+    drOption = await firstVisibleLocator(
+      page,
+      [
+        (p) => p.locator('.cdk-overlay-pane gem-menu-item', { hasText: /Deep research/i }).first(),
+        (p) => p.getByRole('menuitemcheckbox', { name: /Deep research/i }).first(),
+        (p) => p.getByRole('menuitem', { name: /Deep research/i }).first(),
+      ],
+      3000
+    );
+
+    if (!drOption) {
+      await moreTools.focus().catch(() => {});
+      await page.keyboard.press('ArrowRight').catch(() => {});
+      await sleep(500);
+      drOption = await firstVisibleLocator(
+        page,
+        [(p) => p.locator('.cdk-overlay-pane gem-menu-item', { hasText: /Deep research/i }).first()],
+        2000
+      );
+    }
+  }
+
+  if (!drOption) {
+    await page.keyboard.press('Escape').catch(() => {});
+    await page.keyboard.press('Escape').catch(() => {});
+    throw new Error('Expanded "More tools", but "Deep research" option was not found.');
+  }
+
+  await drOption.click();
+  await sleep(600);
+  return { activated: true, via: 'upload-and-tools-submenu' };
+}
+
+async function attachFiles(page, filePaths) {
+  if (!filePaths || filePaths.length === 0) return [];
+  const resolved = filePaths.map((p) => {
+    const abs = path.resolve(p);
+    if (!fs.existsSync(abs)) {
+      throw new Error(`Attachment file not found: ${abs}`);
+    }
+    return abs;
+  });
+
+  // 2026 UI: Click "Upload & tools" (+) -> "Upload files" -> filechooser (handles docs, code, PDFs, images cleanly)
+  const plusBtn = await firstVisibleLocator(
+    page,
+    [
+      'button[aria-label="Upload & tools"]',
+      'button[aria-label*="Upload & tools" i]',
+      'upload-card-button button',
+      'button[aria-label*="Add files" i]',
+    ],
+    5000
+  );
+
+  let uploaded = false;
+  if (plusBtn) {
+    const directChooserPromise = page.waitForEvent('filechooser', { timeout: 1200 }).catch(() => null);
+    await plusBtn.click();
+    let chooser = await directChooserPromise;
+
+    if (chooser) {
+      await chooser.setFiles(resolved);
+      uploaded = true;
+    } else {
+      await sleep(350);
+      const uploadMenuItem = await firstVisibleLocator(
+        page,
+        [
+          (p) => p.locator('.cdk-overlay-pane gem-menu-item', { hasText: /Upload files/i }).first(),
+          (p) => p.getByRole('menuitem', { name: /Upload files/i }).first(),
+        ],
+        3500
+      );
+      if (uploadMenuItem) {
+        const menuChooserPromise = page.waitForEvent('filechooser', { timeout: 8000 }).catch(() => null);
+        await uploadMenuItem.click();
+        chooser = await menuChooserPromise;
+        if (chooser) {
+          await chooser.setFiles(resolved);
+          uploaded = true;
+        }
+      } else {
+        await page.keyboard.press('Escape').catch(() => {});
+      }
+    }
+  }
+
+  // Fallback: direct hidden input[type="file"] matched by file type (image/video vs doc/code)
+  if (!uploaded) {
+    const isMediaOnly = resolved.every((f) => /\.(png|jpe?g|gif|webp|bmp|mp4|mov|webm)$/i.test(f));
+    const preferredInput = isMediaOnly
+      ? page.locator('input[type="file"][accept*="image"]').first()
+      : page.locator('images-files-uploader input[type="file"], input[type="file"]').first();
+    if ((await preferredInput.count()) > 0) {
+      await preferredInput.setInputFiles(resolved);
+      uploaded = true;
+    } else {
+      throw new Error('Could not upload files: neither Upload files menu chooser nor input[type="file"] succeeded.');
+    }
+  }
+
+  // Wait for upload preview chips / spinners to finish (up to 60s)
+  const deadline = Date.now() + 60000;
+  await sleep(1000);
+  while (Date.now() < deadline) {
+    const uploading = await page
+      .evaluate(() => {
+        const spinners = document.querySelectorAll(
+          'uploader-file-preview mat-progress-spinner, uploader-file-preview [role="progressbar"], .file-preview [aria-busy="true"], [class*="upload"] [role="progressbar"]'
+        );
+        return spinners.length > 0;
+      })
+      .catch(() => false);
+    if (!uploading) break;
+    await sleep(400);
+  }
+
+  return resolved;
+}
+
+async function enterPromptAndSend(page, promptBox, prompt) {
+  const tryInsert = async (targetBox) => {
+    await targetBox.click({ force: true });
+    await sleep(200);
+    await page.keyboard.press('Control+A').catch(() => {});
+    await page.keyboard.press('Backspace').catch(() => {});
+    await sleep(100);
+    await page.keyboard.insertText(prompt);
+    await sleep(350);
+    const len = await targetBox
+      .evaluate((el) => (el.innerText || el.textContent || '').trim().length)
+      .catch(() => 0);
+    if (len > 0) return true;
+    await targetBox.fill(prompt).catch(() => {});
+    await sleep(350);
+    const len2 = await targetBox
+      .evaluate((el) => (el.innerText || el.textContent || '').trim().length)
+      .catch(() => 0);
+    return len2 > 0;
+  };
+
+  let inserted = await tryInsert(promptBox);
+  if (!inserted) {
+    const fallbackBox = page.locator('rich-textarea .ql-editor[contenteditable="true"]').first();
+    if ((await fallbackBox.count()) > 0) {
+      inserted = await tryInsert(fallbackBox);
+    }
+  }
+  if (!inserted) {
+    throw new Error('Failed to enter prompt text into Gemini composer.');
+  }
+
+  // Wait for send button to become enabled
+  const sendBtn = await firstVisibleLocator(page, SEND_SELECTORS, 6000);
+  if (sendBtn) {
+    const deadline = Date.now() + 10000;
+    while (Date.now() < deadline) {
+      const disabled = await sendBtn
+        .evaluate((el) => el.disabled || el.getAttribute('aria-disabled') === 'true')
+        .catch(() => false);
+      if (!disabled) break;
+      await sleep(200);
+    }
+    await sendBtn.click();
+  } else {
+    await promptBox.focus();
+    await page.keyboard.press('Enter');
+  }
+}
+
+async function isGenerating(page) {
+  for (const sel of STOP_SELECTORS) {
+    try {
+      const loc = page.locator(sel).first();
+      if ((await loc.count()) > 0 && (await loc.isVisible())) {
+        return true;
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return false;
+}
+
+async function extractLatestResponseRaw(page, { preferImmersive = false } = {}) {
+  return page.evaluate(({ preferImmersive }) => {
+    const cleanCloneHtml = (rootEl) => {
+      if (!rootEl) return '';
+      const clone = rootEl.cloneNode(true);
+      const removeSelectors = [
+        'model-thoughts',
+        '.thoughts-container',
+        '.thought-container',
+        'message-actions',
+        '.response-footer',
+        '.buttons-container',
+        'tts-control',
+        '.sr-only',
+        '.cdk-visually-hidden',
+        '.visually-hidden',
+        'h2.cdk-visually-hidden',
+      ];
+      for (const s of removeSelectors) {
+        clone.querySelectorAll(s).forEach((n) => n.remove());
+      }
+      return clone.innerHTML || '';
+    };
+
+    const stripGeminiStub = (txt) =>
+      (txt || '').replace(/^Gemini said\s*/i, '').trim();
+
+    if (preferImmersive) {
+      const immersive =
+        document.querySelector('deep-research-immersive-panel .markdown') ||
+        document.querySelector('immersive-panel .markdown') ||
+        document.querySelector('[class*="immersive"] .markdown') ||
+        document.querySelector('deep-research-immersive-panel message-content') ||
+        document.querySelector('immersive-panel message-content') ||
+        document.querySelector('deep-research-immersive-panel') ||
+        document.querySelector('immersive-panel');
+
+      if (immersive && stripGeminiStub(immersive.innerText).length > 80) {
+        const hasExportOrCopy = !!document.querySelector(
+          'immersive-panel button[aria-label*="Copy" i], deep-research-immersive-panel button[aria-label*="Copy" i], [class*="immersive"] button[aria-label*="Share" i], [class*="immersive"] button[aria-label*="Export" i]'
+        );
+        return {
+          source: 'immersive-panel',
+          count: document.querySelectorAll('model-response').length,
+          answerHtml: cleanCloneHtml(immersive),
+          answerText: stripGeminiStub(immersive.innerText),
+          thoughtsHtml: '',
+          hasActionBar: hasExportOrCopy,
+          isThinkingSpinner: false,
+        };
+      }
+    }
+
+    const responses = Array.from(document.querySelectorAll('model-response'));
+    if (responses.length === 0) {
+      return {
+        source: 'none',
+        count: 0,
+        answerHtml: '',
+        answerText: '',
+        thoughtsHtml: '',
+        hasActionBar: false,
+        isThinkingSpinner: false,
+      };
+    }
+
+    const last = responses[responses.length - 1];
+    const thoughtsEl =
+      last.querySelector('model-thoughts') ||
+      last.querySelector('.thoughts-container') ||
+      last.querySelector('[class*="thought-content"]');
+    const contentEl =
+      last.querySelector('message-content .markdown') ||
+      last.querySelector('.model-response-text .markdown') ||
+      last.querySelector('message-content') ||
+      last.querySelector('.model-response-text');
+    const planWidget = last.querySelector('deep-research-confirmation-widget');
+
+    const hasActionBar = !!last.querySelector(
+      'copy-button, button[aria-label*="Copy" i], message-actions button, button[aria-label*="Good response" i], button[aria-label*="More" i]'
+    );
+
+    const isThinkingSpinner = !!last.querySelector(
+      'mat-progress-spinner, [role="progressbar"], .avatar_spinner_animation, [class*="thinking-spinner"], bard-avatar[class*="loading"]'
+    );
+
+    const answerHtml =
+      (contentEl ? cleanCloneHtml(contentEl) : '') +
+      (planWidget ? '\n' + cleanCloneHtml(planWidget) : '');
+    const answerText = (
+      (contentEl ? stripGeminiStub(contentEl.innerText) : '') +
+      (planWidget ? '\n' + (planWidget.innerText || '').trim() : '')
+    ).trim();
+
+    return {
+      source: 'model-response',
+      count: responses.length,
+      answerHtml,
+      answerText,
+      thoughtsHtml: thoughtsEl ? thoughtsEl.innerHTML || '' : '',
+      hasActionBar,
+      isThinkingSpinner,
+    };
+  }, { preferImmersive });
+}
+
+async function waitForStandardReply(page, baselineCount, { timeoutMs = 420000, stabilityMs = 2000 } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  let sawStart = false;
+  let lastSnapshot = '';
+  let stableSince = null;
+
+  while (Date.now() < deadline) {
+    const generating = await isGenerating(page);
+    const extracted = await extractLatestResponseRaw(page, { preferImmersive: false });
+
+    if (generating || extracted.count > baselineCount) {
+      sawStart = true;
+    }
+
+    const stillWorking = generating || extracted.isThinkingSpinner;
+    const hasNewAnswer = extracted.count > baselineCount && extracted.answerText.length > 0;
+    const snapshot = `${extracted.count}:${extracted.answerHtml.length}:${extracted.answerText.slice(-120)}`;
+
+    if (sawStart && hasNewAnswer && !stillWorking) {
+      if (snapshot === lastSnapshot) {
+        if (!stableSince) stableSince = Date.now();
+        // Thinking models pause briefly between thought collapse and final text; require action bar + 2s stability,
+        // or 6s stability if action bar markup changes.
+        const requiredWait = extracted.hasActionBar ? stabilityMs : Math.max(stabilityMs, 6000);
+        if (Date.now() - stableSince >= requiredWait) {
+          return extracted;
+        }
+      } else {
+        lastSnapshot = snapshot;
+        stableSince = Date.now();
+      }
+    } else {
+      lastSnapshot = snapshot;
+      stableSince = null;
+    }
+
+    await sleep(400);
+  }
+
+  const screenshot = await saveDebugScreenshot(page, 'timeout-standard');
+  const partial = await extractLatestResponseRaw(page, { preferImmersive: false });
+  const err = new Error(
+    `Timed out after ${timeoutMs}ms waiting for Gemini response (responses=${partial.count}, baseline=${baselineCount}, partialLen=${partial.answerText.length}).`
+  );
+  err.code = 'TIMEOUT';
+  err.details = { screenshot, partialTextPreview: partial.answerText.slice(0, 400) };
+  throw err;
+}
+
+async function waitForStartResearchButton(page, timeoutMs = 120000) {
+  return firstVisibleLocator(
+    page,
+    [
+      (p) => p.getByRole('button', { name: /Start research/i }).first(),
+      'button:has-text("Start research")',
+      'button[data-test-id*="confirm" i]',
+    ],
+    timeoutMs
+  );
+}
+
+async function waitForDeepResearchReport(page, baselineCount, { timeoutMs = 25 * 60 * 1000 } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  let lastSnapshot = '';
+  let stableSince = null;
+  let sawActivity = false;
+
+  while (Date.now() < deadline) {
+    const generating = await isGenerating(page);
+    const inProgressIndicator = await page
+      .evaluate(() => {
+        const text = (document.body?.innerText || '').toLowerCase();
+        const hasProgressText =
+          /\b(researching websites|analyzing results|creating report|searching the web|reading sources)\b/.test(
+            text
+          );
+        const hasProgressBar = !!document.querySelector(
+          'deep-research-immersive-panel [role="progressbar"], immersive-panel [role="progressbar"], deep-research-immersive-panel mat-progress-bar'
+        );
+        return hasProgressText || hasProgressBar;
+      })
+      .catch(() => false);
+
+    const extracted = await extractLatestResponseRaw(page, { preferImmersive: true });
+    if (generating || inProgressIndicator || extracted.source === 'immersive-panel') {
+      sawActivity = true;
+    }
+
+    const readyCandidate =
+      !generating &&
+      !inProgressIndicator &&
+      ((extracted.source === 'immersive-panel' && extracted.answerText.length > 200) ||
+        (extracted.count > baselineCount && extracted.answerText.length > 300 && extracted.hasActionBar));
+
+    const snapshot = `${extracted.source}:${extracted.count}:${extracted.answerHtml.length}:${extracted.answerText.slice(-160)}`;
+
+    if (sawActivity && readyCandidate) {
+      if (snapshot === lastSnapshot) {
+        if (!stableSince) stableSince = Date.now();
+        if (Date.now() - stableSince >= 4500) {
+          return extracted;
+        }
+      } else {
+        lastSnapshot = snapshot;
+        stableSince = Date.now();
+      }
+    } else {
+      lastSnapshot = snapshot;
+      stableSince = null;
+    }
+
+    await sleep(1500);
+  }
+
+  const screenshot = await saveDebugScreenshot(page, 'timeout-deep-research');
+  const err = new Error(`Timed out after ${timeoutMs}ms waiting for Deep Research report to complete.`);
+  err.code = 'TIMEOUT';
+  err.details = { screenshot };
+  throw err;
+}
+
+async function waitForThreadUrl(page, initialUrl, timeoutMs = 15000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const cur = page.url();
+    if (extractThreadIdFromUrl(cur)) {
+      return cur;
+    }
+    if (cur !== initialUrl && !/\/app\/?$/i.test(cur)) {
+      return cur;
+    }
+    await sleep(300);
+  }
+  return page.url();
+}
+
+async function readPageTitle(page) {
+  return page
+    .evaluate(() => {
+      const heading =
+        document.querySelector('.conversation-title') ||
+        document.querySelector('[data-test-id="conversation-title"]');
+      if (heading && heading.textContent?.trim()) {
+        return heading.textContent.trim();
+      }
+      return (document.title || '').replace(/\s*[-–|]\s*Google Gemini\s*$/i, '').trim() || null;
+    })
+    .catch(() => null);
+}
+
+export async function runDoctor({ headless = true, screenshot = false } = {}) {
+  return withBrowserLock(async () => {
+    const conn = await connectGeminiBrowser({ headless });
+    try {
+      const { page } = await navigateToGemini(conn.context, GEMINI_HOME);
+      // Wait for mode switcher & prompt bar controls to finish hydrating
+      await page.waitForSelector('button[data-test-id="bard-mode-menu-button"]', { timeout: 8000 }).catch(() => {});
+      await sleep(400);
+      const activeModel = await readActiveModel(page);
+
+      const probe = await page.evaluate(() => {
+        const count = (sel) => document.querySelectorAll(sel).length;
+        const buttons = Array.from(document.querySelectorAll('button'))
+          .filter((b) => b.getBoundingClientRect().width > 0)
+          .map((b) => ({
+            text: (b.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 60),
+            ariaLabel: b.getAttribute('aria-label') || '',
+            testId: b.getAttribute('data-test-id') || '',
+            tagParent: b.parentElement?.tagName?.toLowerCase() || '',
+          }))
+          .filter((b) => b.text || b.ariaLabel || b.testId)
+          .slice(0, 50);
+
+        return {
+          url: window.location.href,
+          title: document.title,
+          counts: {
+            richTextarea: count('rich-textarea'),
+            qlEditor: count('.ql-editor[contenteditable="true"]'),
+            roleTextbox: count('[role="textbox"]'),
+            bardModeMenuButton: count('button[data-test-id="bard-mode-menu-button"]'),
+            uploadAndToolsButton: count('button[aria-label="Upload & tools"]'),
+            fileInputs: count('input[type="file"]'),
+            modelResponse: count('model-response'),
+          },
+          visibleButtons: buttons,
+        };
+      });
+
+      // Peek at model switcher options without changing selection
+      let modelOptions = [];
+      const switcherBtn = await firstVisibleLocator(
+        page,
+        ['button[data-test-id="bard-mode-menu-button"]', 'bard-mode-switcher button'],
+        3000
+      );
+      if (switcherBtn) {
+        await switcherBtn.click();
+        await sleep(400);
+        modelOptions = await page
+          .evaluate(() => {
+            const items = Array.from(
+              document.querySelectorAll(
+                '.cdk-overlay-pane gem-menu-item[role="menuitemradio"], .cdk-overlay-pane [role="menuitemradio"], .cdk-overlay-pane [role="menuitem"]'
+              )
+            );
+            return items
+              .filter((el) => el.getBoundingClientRect().width > 0)
+              .map((el) => (el.innerText || '').replace(/\s+/g, ' ').trim())
+              .filter(Boolean);
+          })
+          .catch(() => []);
+        await page.keyboard.press('Escape').catch(() => {});
+      }
+
+      const shotPath = screenshot ? await saveDebugScreenshot(page, 'doctor') : null;
+
+      return {
+        ok: true,
+        authenticated: true,
+        daemon: {
+          port: conn.daemon.port,
+          headless: conn.daemon.headless,
+          browserVersion: conn.daemon.browserVersion,
+        },
+        activeModel,
+        modelOptions,
+        probe,
+        screenshot: shotPath,
+      };
+    } finally {
+      await conn.disconnect();
+    }
+  });
+}
+
+export async function sendMessage({
+  prompt,
+  thread = null,
+  name = null,
+  gem = null,
+  model = null,
+  thinkingLevel = null,
+  attach = [],
+  deepResearch = false,
+  planOnly = false,
+  confirmResearch = false,
+  includeThoughts = false,
+  timeoutMs = null,
+  headless = true,
+}) {
+  if (!confirmResearch && (!prompt || !prompt.trim())) {
+    throw new Error('Prompt is required unless --confirm-research is set.');
+  }
+
+  const startedAt = Date.now();
+  const effectiveTimeout = timeoutMs || (deepResearch || confirmResearch ? 25 * 60 * 1000 : 420000);
+
+  return withBrowserLock(
+    async () => {
+      const conn = await connectGeminiBrowser({ headless });
+      try {
+        let targetUrl = GEMINI_HOME;
+        let existingMeta = null;
+        const isNewChat = !thread;
+
+        if (thread) {
+          existingMeta = resolveThreadTarget(thread);
+          targetUrl = existingMeta.url;
+        } else if (gem) {
+          targetUrl = buildGemUrl(gem);
+        }
+
+        const { page, promptBox } = await navigateToGemini(conn.context, targetUrl, { isNewChat });
+        const initialUrl = page.url();
+
+        if (confirmResearch) {
+          const baselineCount = await page.locator('model-response').count();
+          const startBtn = await waitForStartResearchButton(page, 15000);
+          if (!startBtn) {
+            throw new Error('No visible "Start research" button found on this Gemini thread.');
+          }
+          await startBtn.click();
+          const report = await waitForDeepResearchReport(page, baselineCount, {
+            timeoutMs: effectiveTimeout,
+          });
+          const finalUrl = page.url();
+          const threadId = extractThreadIdFromUrl(finalUrl) || existingMeta?.threadId;
+          const title = await readPageTitle(page);
+          const replyMarkdown = htmlToMarkdown(report.answerHtml);
+          const saved = saveThread({
+            threadId: threadId || finalUrl,
+            url: finalUrl,
+            alias: name || existingMeta?.alias,
+            title,
+            model: await readActiveModel(page),
+            gem: existingMeta?.gem || extractGemIdFromUrl(finalUrl),
+            lastTurnCount: report.count,
+          });
+          return {
+            ok: true,
+            mode: 'deep-research',
+            threadId: saved.threadId,
+            alias: saved.alias || null,
+            url: saved.url,
+            title: saved.title,
+            model: saved.model,
+            replyMarkdown,
+            durationMs: Date.now() - startedAt,
+          };
+        }
+
+        let modelSelection = { changed: false, activeModel: await readActiveModel(page) };
+        if (model || thinkingLevel) {
+          modelSelection = await selectModelMode(page, model, thinkingLevel);
+        }
+
+        if (deepResearch) {
+          await activateDeepResearch(page);
+        }
+
+        const attachedFiles = await attachFiles(page, attach);
+        const baselineCount = await page.locator('model-response').count();
+
+        // Re-locate prompt box in case switching mode or enabling Deep Research re-rendered the composer
+        const freshPromptBox = (await firstVisibleLocator(page, PROMPT_SELECTORS, 6000)) || promptBox;
+        await enterPromptAndSend(page, freshPromptBox, prompt);
+
+        // Wait for URL to settle into /app/<id> or /gem/<gem>/<id> on new threads
+        const settledUrlPromise = waitForThreadUrl(page, initialUrl, 20000);
+
+        let extracted;
+        let mode = 'standard';
+
+        if (deepResearch) {
+          mode = planOnly ? 'deep-research-plan' : 'deep-research';
+          const startBtn = await waitForStartResearchButton(page, 120000);
+          if (planOnly) {
+            extracted = await waitForStandardReply(page, baselineCount, { timeoutMs: 60000 });
+          } else if (startBtn) {
+            await startBtn.click();
+            extracted = await waitForDeepResearchReport(page, baselineCount, {
+              timeoutMs: effectiveTimeout,
+            });
+          } else {
+            // Some queries jump straight into research without a confirmation card
+            extracted = await waitForDeepResearchReport(page, baselineCount, {
+              timeoutMs: effectiveTimeout,
+            });
+          }
+        } else {
+          extracted = await waitForStandardReply(page, baselineCount, {
+            timeoutMs: effectiveTimeout,
+          });
+        }
+
+        // Re-check page.url() AFTER reply finishes so long thinking turns still capture /app/<chatId>
+        let finalUrl = page.url();
+        if (!extractThreadIdFromUrl(finalUrl)) {
+          finalUrl = (await waitForThreadUrl(page, initialUrl, 6000)) || (await settledUrlPromise) || page.url();
+        }
+        const threadId = extractThreadIdFromUrl(finalUrl) || existingMeta?.threadId || finalUrl;
+        const title = await readPageTitle(page);
+        const activeModel = await readActiveModel(page);
+        const replyMarkdown = htmlToMarkdown(extracted.answerHtml);
+        const thoughtsMarkdown =
+          includeThoughts && extracted.thoughtsHtml ? htmlToMarkdown(extracted.thoughtsHtml) : undefined;
+
+        const saved = saveThread({
+          threadId,
+          url: finalUrl,
+          alias: name || existingMeta?.alias,
+          title,
+          gem: extractGemIdFromUrl(gem) || existingMeta?.gem || extractGemIdFromUrl(finalUrl),
+          model: activeModel || modelSelection.activeModel,
+          lastTurnCount: extracted.count,
+        });
+
+        return {
+          ok: true,
+          mode,
+          threadId: saved.threadId,
+          alias: saved.alias || null,
+          url: saved.url,
+          title: saved.title,
+          gem: saved.gem || null,
+          model: saved.model || null,
+          attachedFiles,
+          turnCount: extracted.count,
+          replyMarkdown,
+          ...(includeThoughts ? { thoughtsMarkdown: thoughtsMarkdown || '' } : {}),
+          durationMs: Date.now() - startedAt,
+        };
+      } finally {
+        await conn.disconnect();
+      }
+    },
+    { timeoutMs: effectiveTimeout + 60000 }
+  );
+}
+
+export async function readThread({ thread, limit = 10, includeThoughts = false, headless = true }) {
+  const target = resolveThreadTarget(thread);
+  return withBrowserLock(async () => {
+    const conn = await connectGeminiBrowser({ headless });
+    try {
+      const { page } = await navigateToGemini(conn.context, target.url);
+      // Wait for at least one turn to hydrate
+      await page.waitForSelector('user-query, model-response', { timeout: 15000 }).catch(() => {});
+      await sleep(800);
+
+      const rawTurns = await page.evaluate(() => {
+        const cleanCloneHtml = (rootEl) => {
+          if (!rootEl) return '';
+          const clone = rootEl.cloneNode(true);
+          for (const s of ['model-thoughts', 'message-actions', '.buttons-container', 'tts-control', '.sr-only']) {
+            clone.querySelectorAll(s).forEach((n) => n.remove());
+          }
+          return clone.innerHTML || '';
+        };
+
+        const nodes = Array.from(document.querySelectorAll('user-query, model-response'));
+        return nodes.map((el) => {
+          const tag = el.tagName.toLowerCase();
+          if (tag === 'user-query') {
+            const clone = el.cloneNode(true);
+            clone.querySelectorAll('.cdk-visually-hidden, .sr-only, button').forEach((n) => n.remove());
+            return {
+              role: 'user',
+              text: (clone.innerText || '').trim(),
+            };
+          }
+          const thoughtsEl = el.querySelector('model-thoughts');
+          const contentEl =
+            el.querySelector('message-content .markdown') ||
+            el.querySelector('message-content') ||
+            el;
+          return {
+            role: 'assistant',
+            html: cleanCloneHtml(contentEl),
+            thoughtsHtml: thoughtsEl ? thoughtsEl.innerHTML || '' : '',
+          };
+        });
+      });
+
+      const sliced = limit > 0 ? rawTurns.slice(-limit) : rawTurns;
+      const messages = sliced.map((t) => {
+        if (t.role === 'user') {
+          return { role: 'user', content: t.text };
+        }
+        return {
+          role: 'assistant',
+          content: htmlToMarkdown(t.html),
+          ...(includeThoughts ? { thoughts: htmlToMarkdown(t.thoughtsHtml) } : {}),
+        };
+      });
+
+      return {
+        ok: true,
+        threadId: extractThreadIdFromUrl(page.url()) || target.threadId,
+        url: page.url(),
+        title: await readPageTitle(page),
+        totalMessages: rawTurns.length,
+        messages,
+      };
+    } finally {
+      await conn.disconnect();
+    }
+  });
+}
+
+export async function listGems({ headless = true } = {}) {
+  return withBrowserLock(async () => {
+    const conn = await connectGeminiBrowser({ headless });
+    try {
+      const { page } = await navigateToGemini(conn.context, GEMINI_GEMS_URL);
+      await sleep(1500);
+
+      const gems = await page.evaluate(() => {
+        const links = Array.from(document.querySelectorAll('a[href*="/gem/"]'));
+        const seen = new Map();
+        for (const a of links) {
+          const href = a.href;
+          const m = href.match(/\/gem\/([^/?#]+)/);
+          if (!m) continue;
+          const gemId = m[1];
+          if (gemId === 'view' || gemId === 'create') continue;
+          const text = (a.innerText || '').replace(/\s+/g, ' ').trim();
+          if (!seen.has(gemId)) {
+            seen.set(gemId, { gemId, name: text || gemId, url: href });
+          }
+        }
+        return Array.from(seen.values());
+      });
+
+      return { ok: true, count: gems.length, gems };
+    } finally {
+      await conn.disconnect();
+    }
+  });
+}
+
+export async function listThreads({ remote = false, limit = 20, headless = true } = {}) {
+  const local = Object.values(loadThreads()).sort((a, b) =>
+    (b.updatedAt || '').localeCompare(a.updatedAt || '')
+  );
+
+  if (!remote) {
+    return { ok: true, localCount: local.length, local };
+  }
+
+  return withBrowserLock(async () => {
+    const conn = await connectGeminiBrowser({ headless });
+    try {
+      const { page } = await navigateToGemini(conn.context, GEMINI_HOME);
+      await page.waitForSelector('a[href*="/app/"]', { timeout: 6000 }).catch(() => {});
+
+      // Expand sidebar if collapsed
+      const menuBtn = await firstVisibleLocator(
+        page,
+        ['button[aria-label*="Open sidebar" i]', 'button[aria-label*="Main menu" i]', 'button[aria-label*="Expand menu" i]'],
+        1500
+      );
+      const sidebarLinksBefore = await page.locator('a[href*="/app/"]').count();
+      if (sidebarLinksBefore === 0 && menuBtn) {
+        await menuBtn.click();
+        await page.waitForSelector('a[href*="/app/"]', { timeout: 5000 }).catch(() => {});
+      }
+
+      const remoteThreads = await page.evaluate((maxItems) => {
+        const links = Array.from(document.querySelectorAll('a[href*="/app/"]'));
+        const out = [];
+        const seen = new Set();
+        for (const a of links) {
+          const m = a.href.match(/\/app\/([^/?#]+)/);
+          if (!m) continue;
+          const threadId = m[1];
+          if (seen.has(threadId)) continue;
+          seen.add(threadId);
+          out.push({
+            threadId,
+            title: (a.innerText || '').replace(/\s+/g, ' ').trim() || '(untitled)',
+            url: a.href,
+          });
+          if (out.length >= maxItems) break;
+        }
+        return out;
+      }, limit);
+
+      return {
+        ok: true,
+        localCount: local.length,
+        local,
+        remoteCount: remoteThreads.length,
+        remote: remoteThreads,
+      };
+    } finally {
+      await conn.disconnect();
+    }
+  });
+}
