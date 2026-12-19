@@ -1,46 +1,26 @@
-# Tri-Agent Bridge — Progress & Pre-Compaction Checkpoint #2
+# Tri-Agent Bridge — Progress & Live Checkpoint
 
 ## Current State Snapshot
-- **Project Root:** `C:\Users\murad\.gemini\antigravity\scratch\tri-agent-bridge` (Node.js `v22.23.1`, npm `10.9.8`, ESM, PowerShell 5.1, no system Python)
+- **Project Root (Permanent):** `E:\PROJECTS\GITHUB\az4mary\tri-agent-bridge` (relocated from `C:\Users\murad\.gemini\antigravity\scratch\tri-agent-bridge`; Node.js `v22.23.1`, npm `10.9.8`, ESM, PowerShell 5.1)
 - **Dedicated Brave Profile (excluded from Git):** `C:\Users\murad\AppData\Local\tri-agent-bridge\brave-gemini-profile` (Google AI Pro `Nano Real Invest`)
-- **Runtime State:** Clean — `0` active `tri-agent-hubd`, `brave-gemini-profile`, background tasks, or subagents running.
-- **Pre-Compact Metrics (`2026-12-19 16:18`):**
-  - Context Window: `33% used` (`169.3K / 512K` — Instructions/tools `20.5K`, Conversation `148.8K`, Free `342.7K`)
-  - Quota: Gemini Weekly `18% left` (resets `2d 15h`), 5h `100% left`; Claude/GPT Weekly `43% left` (resets `4d 14h`), 5h `100% left`
-  - Compaction count: `1` done -> running **#2** (max before recommending a fresh-chat reset)
+- **Git `master`:** Commit `b9e4062` (relocation + all 7 `tri-agent-hub` bugs fixed; prior `32fb96b`, `07c8de5`, `2c29539`).
 
-## Registered Surfaces
-1. **Codex Desktop (`C:\Users\murad\.codex\config.toml`):** `[mcp_servers.tri_agent_hub]`, dynamic MSIX lookup verified across auto-update (`26.1215.4371.0` -> `26.1215.5372.0`).
-2. **Antigravity Desktop (`C:\Users\murad\.gemini\config\plugins\tri-agent-hub\`):** `plugin.json`, `mcp_config.json`, `skills\tri-agent-hub\SKILL.md`, `rules\AGENTS.md`.
-3. **Unified CLI:** `bin\tri-agent.mjs` / `bin\tri-agent.cmd` and standalone `bin\gemini-web.mjs` / `bin\gemini-web.cmd`.
-4. **Core Hub Modules:** `bin\tri-agent-hubd.mjs`, `bin\mcp-shim.mjs`, `src\hub\{paths,registry,security,client}.mjs`, `src\hub\adapters\{antigravity,codex,gemini}.mjs`, `src\gemini\{browser,driver,markdown,paths,store}.mjs`.
+## Registered Surfaces (Updated to `E:\PROJECTS\GITHUB\az4mary\tri-agent-bridge`)
+1. **Codex Desktop (`C:\Users\murad\.codex\config.toml`):** `[mcp_servers.tri_agent_hub]` points to `E:\PROJECTS\GITHUB\az4mary\tri-agent-bridge\bin\mcp-shim.mjs --caller=codex`.
+2. **Antigravity Desktop (`C:\Users\murad\.gemini\config\plugins\tri-agent-hub\`):** `mcp_config.json` and `skills\tri-agent-hub\SKILL.md` point to `E:\PROJECTS\GITHUB\az4mary\tri-agent-bridge`.
+3. **Unified CLI:** `node E:\PROJECTS\GITHUB\az4mary\tri-agent-bridge\bin\tri-agent.mjs <status|daemon|lease|run|poll|cancel|threads|read|rename>`
 
-## Completed & Verified Milestones
-- **Milestone 1 (`gemini-web` CLI):** Invisible headless `--headless=new` + `Neon High`, multi-turn, attachments, `read`, `threads --remote`, Deep Research DOM calibration.
-- **Milestone 2 (`tri-agent-hub` Built, Registered & E2E Verified — commit `07c8de5`):**
-  - MCP stdio handshake (`7` tools), security guardrails (`WRITE_DENIED_PATH`, `Origin` 403, missing Bearer 401), Antigravity live turn (`AGY_BRIDGE_OK`), Codex live turn (`CODEX_BRIDGE_OK`, rename + read), Gemini thread listing.
-- **Milestone 3 (Live Dogfooding: Gemini Web ↔ Antigravity `context-management` Audit — COMPLETE):**
-  - Gemini Web thread: `ec0a2d40d8b95622` (`https://gemini.google.com/app/ec0a2d40d8b95622`, `Neon High`)
-  - Target project: `E:\PROJECTS\GITHUB\az4mary\context-management` (`projectId: 16b4aad0-78c2-494f-a5d9-c9f50645149a`)
-  - Antigravity Neon agent: `b5eb54bc-a6bd-4fa1-b1a3-4e8b5fd76c6a` (`gemini-4-neon-high`; subagent `91a40ea9-e30c-462e-af4d-30c91a5d9688`; archived superseded pro chat `6d8adb2e-fd2e-4ae9-943a-a9687bf6a7c4`)
-  - Audit result from Gemini Web: **PASS WITH 2 PRIORITY HARDENING FIXES** (6 full passes, 1 conditional pass; `92.1%` KV-cache hit; `26,865` tokens = `5.2%` boot).
-    - P0: Split `.agents/skills/context-window-architect/SKILL.md` (`21,849` B, 91% of `24,000`-byte cap).
-    - P1: Add explicit Universal Cold-Boot Bundle to `AGENTS.md`.
-    - P1: Remove `(or targeted line-range read)` exception in `raw/_index.md`.
-    - P2: Split/guard `wiki/context-window-management-guide.md` (`118,796` B).
-    - P2: Add PowerShell `ConvertFrom-Json` hint to `session-handover/SKILL.md`; use `[System.IO.File]::ReadAllLines().Length` for line counts.
-  - Smoke-test edits still intact in `context-management`: `M memory-bank/activeContext.md` (+1), `M memory-bank/tasks.json` (+8). Revert with `git checkout -- memory-bank/activeContext.md memory-bank/tasks.json`.
+## All 7 `tri-agent-hub` Bugs Fixed (`b9e4062`)
+1. `src\hub\adapters\antigravity.mjs`: Polls parent AND discovered spawned child subagents (`transcript.jsonl` `conversationId`s) before treating `RUN_STATE_IDLE` as finished.
+2. `src\hub\adapters\gemini.mjs` + `src\gemini\driver.mjs`: Wired `AbortSignal` (`throwIfAborted`, `sleepAbortable`) through `sendMessage`, `waitForStandardReply`, and `waitForDeepResearchReport` so `job_cancel` interrupts polling and unblocks `this.queue`.
+3. `src\gemini\driver.mjs` + `gemini.mjs` + `bin\tri-agent-hubd.mjs`: Added live `progress` heartbeats (`phase`, `hasStopBtn`, `userCount`, `modelCount`, `partialLen`, `isThinkingSpinner`) in `job_poll` and safe single-reload silent SSE stall recovery (only after `userCount` persists on a `/app/<id>` URL).
+4. `src\hub\adapters\antigravity.mjs` + `SKILL.md`: Documented shell-lease requirement (`tri-agent lease`) and added diagnostic `hint` in `hub_status` when disconnected (Antigravity does not inject LS env vars into MCP child processes).
+5. `bin\mcp-shim.mjs` + `antigravity.mjs` + `tri-agent-hubd.mjs` + `tri-agent.mjs`: Added optional `projectId` and `readOnlyPrefix` (default `true`) parameters and documented exact model IDs (`gemini-4-neon-{low,medium,high,xhigh}`, etc.).
+6. `src\hub\adapters\gemini.mjs`: Formatted `thread_read` output as clean Markdown (`# Gemini Thread: ...` / `### USER` / `### ASSISTANT`) instead of raw `JSON.stringify`.
+7. `src\gemini\driver.mjs`: Fixed `--model neon --thinking medium` switching inside an existing `Neon High` thread (flat-match check, broader submenu selectors, hover → click → ArrowRight fallback).
 
-## Exact 7 `tri-agent-hub` Bugs/Gaps to Fix Next
-1. **`src\hub\adapters\antigravity.mjs`:** Wait for spawned child subagents (`transcript.jsonl` `conversationId`s) when parent flips to `RUN_STATE_IDLE`.
-2. **`src\hub\adapters\gemini.mjs`:** Wire `AbortSignal` into `driver.mjs` so `job_cancel` actually unblocks `this.queue` instead of leaving cancelled Playwright calls wedged.
-3. **`src\gemini\driver.mjs` + `gemini.mjs`:** Emit live `phase`/`hasStopBtn`/`userCount`/`modelCount`/`partialLen` heartbeats in `job_poll`, and only reload to recover silent SSE stalls once `userCount` has persisted.
-4. **Antigravity MCP lease gap:** Antigravity does not inject `ANTIGRAVITY_LS_ADDRESS` / `ANTIGRAVITY_CSRF_TOKEN` into MCP plugin child processes (only agent shells), so `hub_status` reports `antigravity.connected: false` until a shell pushes a lease.
-5. **`bin\mcp-shim.mjs` + `antigravity.mjs`:** Add optional `projectId` and `readOnlyPrefix` (default `true`) args to `agent_run`; document exact model IDs (`gemini-4-neon-high`, etc.).
-6. **`src\hub\adapters\gemini.mjs`:** Format `thread_read` output as real Markdown instead of `JSON.stringify(res, null, 2)`.
-7. **`src\gemini\driver.mjs`:** Fix `--model neon --thinking medium` mode switching inside an existing `Neon High` thread.
+## Active `/goal` Verification
+- Relay via `tri-agent-hub` between Gemini Web `ec0a2d40d8b95622` and Antigravity Desktop `8d592729-6bae-4f7b-b055-ecac0bd659fb` (Hannah Lindholm) to share the exact audit prompt sent and reach a final agreement on the next step pending user approval gate.
 
-## Key Artifact Pointers
-- `docs\gemini-research-reply.md` (Gemini Web architecture reply from `c1d9835a555ccb4c`)
-- `docs\hannah-consult-reply.md` (verbatim compaction ruling)
-- Scratch audit data: `C:\Users\murad\.gemini\antigravity\brain\c2d26b75-1294-4d53-ac0d-1e2c79373615\scratch\{report-for-gemini.md,gemini-final-audit.json,ps-ground-truth.txt}`
+## Out-of-Scope / Bookmarked for Deletion on Next Compaction
+- **DROP ON NEXT COMPACTION:** Old Point 2 (`context-management` P0–P2 audit fixes & smoke-test revert details from prior `ec0a2d40d8b95622` audit) — explicitly marked out-of-scope by user.
