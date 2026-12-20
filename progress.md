@@ -1,18 +1,24 @@
-# Tri-Agent Bridge — Progress & Option 2 Autonomous Broker Complete
+# Tri-Agent Bridge — Pre-Compaction Checkpoint #4
 
 ## Current State Snapshot
 - **Project Root (Permanent):** `E:\PROJECTS\GITHUB\az4mary\tri-agent-bridge` (Node.js `v22.23.1`, npm `10.9.8`, ESM, PowerShell 5.1)
 - **Dedicated Brave Profile (excluded from Git):** `C:\Users\murad\AppData\Local\tri-agent-bridge\brave-gemini-profile` (Google AI Pro `Nano Real Invest`)
-- **Runtime State:** Clean after daemon shutdown (`tri-agent-hubd` stopped after verification).
-- **Git `master`:** Option 2 Autonomous Envelope Broker implemented, live-tested, and committed on top of `955040f`.
+- **Runtime State:** Clean — `0` active `tri-agent-hubd`, background tasks, subagents, or `scratch\` artifacts.
+- **Pre-Compact Metrics (`2026-12-20 02:12`):**
+  - Context Window: `27% used` (`138.6K / 512K` — Instructions/tools `20.1K`, Conversation `118.5K`, Free `373.4K`)
+  - Quota: Gemini Weekly `10% left` (resets `2d 5h`), 5h `94% left` (resets `4h 24m`); Claude/GPT Weekly `43% left` (resets `4d 4h`), 5h `100% left`
+  - Compaction count: `3` done -> running **#4** (fresh-chat reset strongly recommended before substantial new work)
+- **Git `master`:** Clean at `c8e9297` (`origin/master`; prior `a5fbafb`, `955040f`, `df2bd9a`, `b9e4062`, `32fb96b`, `07c8de5`, `2c29539`).
 
 ## Original `/grill-me` Topology (`step_index: 17`)
 - `A1: (Recommended) Bidirectional Antigravity <-> Codex + shared Gemini Web bridge — Antigravity and Codex can each message/delegate to the other and call Gemini Web via a shared local CLI/MCP hub`
 
-## Registered Surfaces (Updated to `E:\PROJECTS\GITHUB\az4mary\tri-agent-bridge`)
+## Registered & Staged Surfaces
 1. **Codex Desktop (`C:\Users\murad\.codex\config.toml`):** `[mcp_servers.tri_agent_hub]` points to `E:\PROJECTS\GITHUB\az4mary\tri-agent-bridge\bin\mcp-shim.mjs --caller=codex`.
-2. **Antigravity Desktop (`C:\Users\murad\.gemini\config\plugins\tri-agent-hub\`):** `mcp_config.json` and `skills\tri-agent-hub\SKILL.md` point to `E:\PROJECTS\GITHUB\az4mary\tri-agent-bridge`. *(Reload MCP plugins in Antigravity Desktop so old PID `7816` switches off the legacy `scratch\` path.)*
-3. **Unified CLI:** `node E:\PROJECTS\GITHUB\az4mary\tri-agent-bridge\bin\tri-agent.mjs <status|daemon|lease|run|poll|cancel|threads|read|rename>`
+2. **Staged Antigravity Plugin (in repo until approved):** `E:\PROJECTS\GITHUB\az4mary\tri-agent-bridge\plugin\tri-agent-hub\` (`mcp_config.json`, `plugin.json`, `rules\AGENTS.md`, `skills\tri-agent-hub\SKILL.md`). Old `C:\Users\murad\.gemini\config\plugins\tri-agent-hub` has been deleted.
+3. **Standalone Global Skill:** `C:\Users\murad\.gemini\config\skills\gemini-web-headless\SKILL.md` (moved out of plugin so all agents discover it directly).
+4. **Unified CLI:** `node E:\PROJECTS\GITHUB\az4mary\tri-agent-bridge\bin\tri-agent.mjs <status|daemon|lease|run|poll|cancel|threads|read|rename|broker>`
+5. **Direct Headless Gemini Web CLI:** `node E:\PROJECTS\GITHUB\az4mary\tri-agent-bridge\bin\gemini-web.mjs <login|daemon|doctor|send|read|threads|gems>`
 
 ## All 7 `tri-agent-hub` Bugs Fixed & Live-Verified (`b9e4062`)
 1. `src\hub\adapters\antigravity.mjs`: Polls parent AND discovered spawned child subagents (`transcript.jsonl` `conversationId`s) before treating `RUN_STATE_IDLE` as finished *(verified live in Hop 1)*.
@@ -42,8 +48,13 @@
   - Broker auto-dispatched directly to Hannah (`agy-0ba19284` / `f3effbb1-8b0e-4f3d-83df-a39dcc8535d4`) with zero coordinator relay; Hannah returned her full **Joint Sign-Off — Ready for Owner Approval Gate (READ-ONLY Consensus Reached)** in ~38s.
   - Broker auto-returned Hannah's reply to Gemini Web inside `<<TRI_AGENT_REPLY ...>>` (Turn 2 hit a Gemini Web DOM/SSE stream drop after 23 messages, and a subsequent nudge on `Neon Medium` returned a canned refusal).
 
+## Verified Platform Constraints & User Preferences
+- **No append-to-existing RPC:** Antigravity's documented `ConversationService` has no method to append into an existing chat (`CreateConversation` `[Cont. #N]` creates a new chat instead).
+- **No cross-project `send_message`:** Antigravity blocks `send_message` across projects (`outside-of-project` != `b3521be0-6491-4fa0-b8b6-a1334c530c7f`).
+- **Write discipline:** Always ask before writing any files outside the active project folder.
+- **Conversation quality:** Avoid pre-baked recap prompts and heavy XML-style envelopes when testing real peer dialogue.
+
 ## Open / Optional Next Steps
-1. Reload `tri-agent-hub` MCP plugin in Antigravity Desktop so the new `broker_*` tools are exposed alongside `agent_run` / `job_poll`.
-2. Consider raising/auto-refreshing Antigravity's `LEASE_TTL_MS` or adding a built-in lease note when starting multi-minute Gemini broker sessions.
-3. Add a fresh-thread rotation hint when Gemini Web threads exceed ~20 messages to avoid DOM/SSE drops.
-4. Delete legacy `C:\Users\murad\.gemini\antigravity\scratch\tri-agent-bridge` once confirmed unused.
+1. Approve/re-install `plugin\tri-agent-hub\` when ready (or keep using standalone `gemini-web-headless` skill directly).
+2. Delete legacy duplicate repo `C:\Users\murad\.gemini\antigravity\scratch\tri-agent-bridge` once confirmed unused.
+3. Optional: consider raising/auto-refreshing Antigravity's `LEASE_TTL_MS` (2 min) for multi-minute Gemini broker turns, and rotating Gemini Web threads after ~20 messages to avoid SSE drops.
