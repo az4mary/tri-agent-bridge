@@ -5,6 +5,7 @@ import http from 'node:http';
 import { AntigravityAdapter } from '../src/hub/adapters/antigravity.mjs';
 import { CodexAdapter } from '../src/hub/adapters/codex.mjs';
 import { GeminiAdapter } from '../src/hub/adapters/gemini.mjs';
+import { EnvelopeBroker } from '../src/hub/broker.mjs';
 import {
   ensureHubDirs,
   getHubInfoPath,
@@ -80,6 +81,13 @@ const loopGuard = new LoopGuard({ defaultMaxHops: config.maxHops || 2 });
 const antigravity = new AntigravityAdapter({ registry, logger });
 const codex = new CodexAdapter({ registry, logger });
 const gemini = new GeminiAdapter({ registry, logger });
+const broker = new EnvelopeBroker({
+  adapters: { antigravity, codex, gemini },
+  logger,
+  config: { maxRetainedSessions: 200, readOnlyPrefix: true },
+  validateAllowWrite: (ctx) =>
+    validateAllowWrite({ allowWrite: true, cwd: ctx.cwd || null, hopCount: 0, config }),
+});
 
 const jobs = new Map(); // jobId -> job record
 
@@ -411,6 +419,54 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, result);
     }
 
+    if (req.method === 'POST' && route === '/v1/broker/start') {
+      const body = await readJsonBody(req);
+      try {
+        const created = broker.startSession({
+          initiator: body.initiator,
+          initiatorThreadId: body.initiatorThreadId,
+          initialPrompt: body.initialPrompt ?? body.prompt,
+          initiatorModel: body.initiatorModel,
+          initiatorThinkingLevel: body.initiatorThinkingLevel,
+          defaultPeerTarget: body.defaultPeerTarget,
+          defaultPeerThreadId: body.defaultPeerThreadId,
+          defaultPeerModel: body.defaultPeerModel,
+          defaultPeerProjectId: body.defaultPeerProjectId,
+          maxTurns: body.maxTurns,
+          allowWrite: body.allowWrite === true,
+        });
+        const waitMs = Number(body.waitMs ?? url.searchParams.get('waitMs') ?? 0);
+        const snapshot = waitMs > 0 ? await broker.waitForSession(created.id, waitMs) : created;
+        return sendJson(res, 200, snapshot);
+      } catch (err) {
+        return sendJson(res, 400, { error: err.message, code: err.code || 'BROKER_BAD_REQUEST' });
+      }
+    }
+
+    if (req.method === 'GET' && route === '/v1/broker') {
+      const status = url.searchParams.get('status') || undefined;
+      const limit = url.searchParams.has('limit') ? Number(url.searchParams.get('limit')) : undefined;
+      return sendJson(res, 200, { ok: true, sessions: broker.listSessions({ status, limit }) });
+    }
+
+    const brokerCancelMatch = /^\/v1\/broker\/([^/]+)\/cancel$/.exec(route);
+    if (req.method === 'POST' && brokerCancelMatch) {
+      const snapshot = broker.cancelSession(decodeURIComponent(brokerCancelMatch[1]));
+      if (!snapshot) return sendJson(res, 404, { error: 'Broker session not found', code: 'SESSION_NOT_FOUND' });
+      return sendJson(res, 200, snapshot);
+    }
+
+    const brokerSessionMatch = /^\/v1\/broker\/([^/]+)$/.exec(route);
+    if (req.method === 'GET' && brokerSessionMatch) {
+      const waitMs = Number(url.searchParams.get('waitMs') || '0');
+      const snapshot = await broker.waitForSession(
+        decodeURIComponent(brokerSessionMatch[1]),
+        Number.isFinite(waitMs) ? waitMs : 0
+      );
+      if (!snapshot) return sendJson(res, 404, { error: 'Broker session not found', code: 'SESSION_NOT_FOUND' });
+      return sendJson(res, 200, snapshot);
+    }
+
     if (req.method === 'POST' && route === '/v1/shutdown') {
       sendJson(res, 200, { ok: true, shuttingDown: true });
       setTimeout(() => shutdown('HTTP'), 50);
@@ -429,6 +485,11 @@ const server = http.createServer(async (req, res) => {
 
 async function shutdown(reason) {
   logger(`Shutting down hub daemon (${reason})...`);
+  try {
+    broker.cancelAll(`Hub shutting down (${reason})`);
+  } catch {
+    // ignore
+  }
   try {
     await codex.shutdown();
   } catch {

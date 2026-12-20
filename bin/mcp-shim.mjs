@@ -212,6 +212,100 @@ server.tool(
   }
 );
 
+server.tool(
+  'broker_start',
+  'Start an autonomous envelope broker session where an initiator (default gemini) emits <<TRI_AGENT_CALL ...>> envelopes auto-dispatched to peer agents until <<TRI_AGENT_DONE>>.',
+  {
+    initialPrompt: z.string().min(1),
+    initiator: z.enum(['codex', 'antigravity', 'gemini']).optional().default('gemini'),
+    initiatorThreadId: z.string().optional(),
+    initiatorModel: z.string().optional(),
+    initiatorThinkingLevel: z.enum(['low', 'medium', 'high']).optional(),
+    defaultPeerTarget: z.enum(['codex', 'antigravity', 'gemini']).optional(),
+    defaultPeerThreadId: z.string().optional(),
+    defaultPeerModel: z.string().optional(),
+    defaultPeerProjectId: z.string().optional(),
+    maxTurns: z.number().int().min(1).max(50).optional().default(6),
+    allowWrite: z.boolean().optional().default(false),
+    waitMs: z.number().int().min(0).max(45000).optional().default(0),
+  },
+  async (args) => {
+    try {
+      const data = await hubRequest('/v1/broker/start', {
+        method: 'POST',
+        caller,
+        body: args,
+        timeoutMs: Math.max(30000, (args.waitMs || 0) + 15000),
+      });
+      return asToolResult(data);
+    } catch (err) {
+      return asToolResult({ error: err.message, code: err.code || 'ERROR' }, true);
+    }
+  }
+);
+
+server.tool(
+  'broker_status',
+  'Get or long-poll status, progress, transcript, and finalAgreement of an autonomous broker session.',
+  {
+    sessionId: z.string().min(1),
+    waitMs: z.number().int().min(0).max(45000).optional().default(0),
+  },
+  async ({ sessionId, waitMs }) => {
+    try {
+      const qs = waitMs ? `?waitMs=${encodeURIComponent(waitMs)}` : '';
+      const data = await hubRequest(`/v1/broker/${encodeURIComponent(sessionId)}${qs}`, {
+        caller,
+        timeoutMs: Math.max(30000, waitMs + 15000),
+      });
+      return asToolResult(data);
+    } catch (err) {
+      return asToolResult({ error: err.message, code: err.code || 'ERROR' }, true);
+    }
+  }
+);
+
+server.tool(
+  'broker_list',
+  'List autonomous broker sessions.',
+  {
+    status: z.string().optional(),
+    limit: z.number().int().min(1).max(100).optional(),
+  },
+  async ({ status, limit }) => {
+    try {
+      const qs = new URLSearchParams();
+      if (status) qs.set('status', status);
+      if (limit) qs.set('limit', String(limit));
+      const suffix = qs.toString() ? `?${qs.toString()}` : '';
+      const data = await hubRequest(`/v1/broker${suffix}`, { caller, timeoutMs: 15000 });
+      return asToolResult(data);
+    } catch (err) {
+      return asToolResult({ error: err.message, code: err.code || 'ERROR' }, true);
+    }
+  }
+);
+
+server.tool(
+  'broker_cancel',
+  'Cancel a running autonomous broker session.',
+  {
+    sessionId: z.string().min(1),
+  },
+  async ({ sessionId }) => {
+    try {
+      const data = await hubRequest(`/v1/broker/${encodeURIComponent(sessionId)}/cancel`, {
+        method: 'POST',
+        caller,
+        timeoutMs: 15000,
+      });
+      return asToolResult(data);
+    } catch (err) {
+      return asToolResult({ error: err.message, code: err.code || 'ERROR' }, true);
+    }
+  }
+);
+
 let heartbeatTimer = null;
 if (process.env.ANTIGRAVITY_LS_ADDRESS && process.env.ANTIGRAVITY_CSRF_TOKEN) {
   pushAntigravityLeaseIfAvailable().catch(() => {});

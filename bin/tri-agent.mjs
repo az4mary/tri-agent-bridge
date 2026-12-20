@@ -1,5 +1,13 @@
 #!/usr/bin/env node
+import { readFileSync } from 'node:fs';
 import { ensureHubRunning, getHubHealth, hubRequest, stopHubDaemon } from '../src/hub/client.mjs';
+
+function resolvePrompt(flags, fallbackPositional) {
+  if (flags['prompt-file']) {
+    return readFileSync(flags['prompt-file'], 'utf8').replace(/^\uFEFF/, '');
+  }
+  return flags.prompt || fallbackPositional;
+}
 
 function parseArgs(argv) {
   const positionals = [];
@@ -64,7 +72,7 @@ try {
     );
   } else if (cmd === 'run') {
     const target = flags.target || positionals[1];
-    const prompt = flags.prompt || positionals[2];
+    const prompt = resolvePrompt(flags, positionals[2]);
     const waitMs = flags.wait ? Number(flags.wait) : 25000;
     const body = {
       target,
@@ -119,9 +127,58 @@ try {
         body: { target, threadId, title },
       })
     );
+  } else if (cmd === 'broker') {
+    const sub = positionals[1] || 'list';
+    if (sub === 'start') {
+      const initialPrompt = resolvePrompt(flags, positionals[2]);
+      if (!initialPrompt) throw new Error('Provide --prompt or --prompt-file <path>.');
+      const waitMs = flags['wait-ms'] ? Number(flags['wait-ms']) : 0;
+      print(
+        await hubRequest('/v1/broker/start', {
+          method: 'POST',
+          timeoutMs: Math.max(30000, waitMs + 15000),
+          body: {
+            initiator: flags.initiator || 'gemini',
+            initiatorThreadId: flags['initiator-thread'] || undefined,
+            initialPrompt,
+            initiatorModel: flags['initiator-model'] || undefined,
+            initiatorThinkingLevel: flags['thinking-level'] || undefined,
+            defaultPeerTarget: flags.peer || undefined,
+            defaultPeerThreadId: flags['peer-thread'] || undefined,
+            defaultPeerModel: flags['peer-model'] || undefined,
+            defaultPeerProjectId: flags['peer-project'] || undefined,
+            maxTurns: flags['max-turns'] ? Number(flags['max-turns']) : 6,
+            allowWrite: Boolean(flags['allow-write']),
+            waitMs,
+          },
+        })
+      );
+    } else if (sub === 'status') {
+      const sessionId = positionals[2] || flags.session;
+      if (!sessionId) throw new Error('Usage: tri-agent broker status <sessionId> [--wait-ms N]');
+      const waitMs = flags['wait-ms'] ? Number(flags['wait-ms']) : 0;
+      const qs = waitMs > 0 ? `?waitMs=${encodeURIComponent(waitMs)}` : '';
+      print(
+        await hubRequest(`/v1/broker/${encodeURIComponent(sessionId)}${qs}`, {
+          timeoutMs: Math.max(30000, waitMs + 15000),
+        })
+      );
+    } else if (sub === 'list') {
+      const qs = new URLSearchParams();
+      if (flags.status) qs.set('status', String(flags.status));
+      if (flags.limit) qs.set('limit', String(flags.limit));
+      const suffix = qs.toString() ? `?${qs.toString()}` : '';
+      print(await hubRequest(`/v1/broker${suffix}`));
+    } else if (sub === 'cancel') {
+      const sessionId = positionals[2] || flags.session;
+      if (!sessionId) throw new Error('Usage: tri-agent broker cancel <sessionId>');
+      print(await hubRequest(`/v1/broker/${encodeURIComponent(sessionId)}/cancel`, { method: 'POST' }));
+    } else {
+      throw new Error('Usage: tri-agent broker <start|status|list|cancel> [options]');
+    }
   } else {
     console.error(
-      'Usage: tri-agent <status|daemon start|stop|status|lease|run|poll|cancel|threads|read|rename>'
+      'Usage: tri-agent <status|daemon start|stop|status|lease|run|poll|cancel|threads|read|rename|broker start|status|list|cancel>'
     );
     process.exit(1);
   }
