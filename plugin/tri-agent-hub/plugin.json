@@ -1,0 +1,20 @@
+{
+  "name": "tri-agent-hub",
+  "displayName": "Tri-Agent Hub",
+  "version": "0.1.0",
+  "description": "Local 3-way communication hub connecting Antigravity Desktop, Codex Desktop, and Gemini Web App (invisible headless Brave CDP).",
+  "license": "MIT",
+  "keywords": [
+    "codex",
+    "gemini",
+    "antigravity",
+    "mcp",
+    "tri-agent",
+    "bridge"
+  ],
+  "suggestedPrompts": [
+    "Check tri-agent hub status across Antigravity, Codex, and Gemini Web",
+    "Ask Codex Desktop (read-only) to review the current repository",
+    "Send a deep architecture question to Gemini Web (Neon High) and poll until done"
+  ]
+}

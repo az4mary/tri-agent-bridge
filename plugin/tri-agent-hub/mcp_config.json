@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "tri-agent-hub": {
+      "command": "C:\\Program Files\\nodejs\\node.exe",
+      "args": [
+        "E:\\PROJECTS\\GITHUB\\az4mary\\tri-agent-bridge\\bin\\mcp-shim.mjs",
+        "--caller=antigravity"
+      ]
+    }
+  }
+}
