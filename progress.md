@@ -56,5 +56,9 @@
 
 ## Open / Optional Next Steps
 1. Approve/re-install `plugin\tri-agent-hub\` when ready (or keep using standalone `gemini-web-headless` skill directly).
-2. Delete legacy duplicate repo `C:\Users\murad\.gemini\antigravity\scratch\tri-agent-bridge` once confirmed unused.
-3. Optional: consider raising/auto-refreshing Antigravity's `LEASE_TTL_MS` (2 min) for multi-minute Gemini broker turns, and rotating Gemini Web threads after ~20 messages to avoid SSE drops.
+2. Optional: consider raising/auto-refreshing Antigravity's `LEASE_TTL_MS` (2 min) for multi-minute Gemini broker turns, and rotating Gemini Web threads after ~20 messages to avoid SSE drops.
+
+## Cleanup Log (`2026-12-20`)
+- Deleted legacy duplicate repo `C:\Users\murad\.gemini\antigravity\scratch\tri-agent-bridge` (old snapshot at `32fb96b`).
+- Removed empty `scripts\` directory in `E:\PROJECTS\GITHUB\az4mary\tri-agent-bridge`.
+- Verified `C:\Users\murad\.codex\config.toml` points to `E:\PROJECTS\GITHUB\az4mary\tri-agent-bridge\bin\mcp-shim.mjs` and conversation `scratch\` is empty.
