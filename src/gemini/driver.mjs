@@ -779,9 +779,18 @@ async function extractLatestResponseRaw(page, { preferImmersive = false } = {}) 
       'copy-button, button[aria-label*="Copy" i], message-actions button, button[aria-label*="Good response" i], button[aria-label*="More" i]'
     );
 
-    const isThinkingSpinner = !!last.querySelector(
+    const isElementVisible = (el) => {
+      if (!el) return false;
+      const r = el.getBoundingClientRect();
+      if (r.width === 0 || r.height === 0) return false;
+      const cs = getComputedStyle(el);
+      return cs.display !== 'none' && cs.visibility !== 'hidden' && cs.opacity !== '0';
+    };
+
+    const spinnerCandidates = last.querySelectorAll(
       'mat-progress-spinner, [role="progressbar"], .avatar_spinner_animation, [class*="thinking-spinner"], bard-avatar[class*="loading"]'
     );
+    const isThinkingSpinner = Array.from(spinnerCandidates).some(isElementVisible);
 
     const answerHtml =
       (contentEl ? cleanCloneHtml(contentEl) : '') +
@@ -810,6 +819,8 @@ async function waitForStandardReply(
     timeoutMs = 420000,
     stabilityMs = 2000,
     baselineUserCount = 0,
+    baselineLastAnswerText = '',
+    baselineLastUserText = '',
     signal = null,
     onProgress = null,
   } = {}
@@ -817,6 +828,7 @@ async function waitForStandardReply(
   const startedAt = Date.now();
   const deadline = startedAt + timeoutMs;
   let sawStart = false;
+  let sawGenerating = false;
   let lastSnapshot = '';
   let lastProgressKey = '';
   let lastProgressEmitAt = 0;
@@ -829,13 +841,34 @@ async function waitForStandardReply(
     const generating = await isGenerating(page);
     const extracted = await extractLatestResponseRaw(page, { preferImmersive: false });
     const userCount = await page.locator('user-query').count().catch(() => 0);
+    const lastUserText = await page
+      .locator('user-query')
+      .last()
+      .innerText()
+      .then((t) => (t || '').trim())
+      .catch(() => '');
 
-    if (generating || extracted.count > baselineCount) {
+    const answerChangedFromBaseline =
+      !!extracted.answerText &&
+      extracted.answerText.length > 0 &&
+      extracted.answerText !== baselineLastAnswerText;
+    const userTurnAdvanced =
+      userCount > baselineUserCount ||
+      (!!lastUserText && !!baselineLastUserText && lastUserText !== baselineLastUserText);
+
+    if (generating) {
+      sawGenerating = true;
+    }
+    if (generating || extracted.count > baselineCount || answerChangedFromBaseline || userTurnAdvanced) {
       sawStart = true;
     }
 
-    const stillWorking = generating || extracted.isThinkingSpinner;
-    const hasNewAnswer = extracted.count > baselineCount && extracted.answerText.length > 0;
+    // If the action bar is rendered and no Stop button is visible, do not let a stale spinner hang forever.
+    const stillWorking = generating || (extracted.isThinkingSpinner && !extracted.hasActionBar);
+    const hasNewAnswer =
+      (extracted.count > baselineCount && extracted.answerText.length > 0) ||
+      (userTurnAdvanced && answerChangedFromBaseline) ||
+      (sawGenerating && !generating && extracted.hasActionBar && extracted.answerText.length > 0);
     const snapshot = `${extracted.count}:${extracted.answerHtml.length}:${extracted.answerText.slice(-120)}`;
     const activitySig = `${extracted.count}:${extracted.answerHtml.length}:${extracted.thoughtsHtml.length}`;
 
@@ -1228,6 +1261,14 @@ export async function sendMessage({
         const attachedFiles = await attachFiles(page, attach);
         const baselineCount = await page.locator('model-response').count();
         const baselineUserCount = await page.locator('user-query').count().catch(() => 0);
+        const baselineRaw = await extractLatestResponseRaw(page, { preferImmersive: false });
+        const baselineLastAnswerText = baselineRaw.answerText || '';
+        const baselineLastUserText = await page
+          .locator('user-query')
+          .last()
+          .innerText()
+          .then((t) => (t || '').trim())
+          .catch(() => '');
 
         // Re-locate prompt box in case switching mode or enabling Deep Research re-rendered the composer
         const freshPromptBox = (await firstVisibleLocator(page, PROMPT_SELECTORS, 6000)) || promptBox;
@@ -1248,6 +1289,8 @@ export async function sendMessage({
             extracted = await waitForStandardReply(page, baselineCount, {
               timeoutMs: 60000,
               baselineUserCount,
+              baselineLastAnswerText,
+              baselineLastUserText,
               signal,
               onProgress,
             });
@@ -1270,6 +1313,8 @@ export async function sendMessage({
           extracted = await waitForStandardReply(page, baselineCount, {
             timeoutMs: effectiveTimeout,
             baselineUserCount,
+            baselineLastAnswerText,
+            baselineLastUserText,
             signal,
             onProgress,
           });
