@@ -13,7 +13,8 @@
   "scripts": {
     "gemini": "node ./bin/gemini-web.mjs",
     "hub": "node ./bin/tri-agent-hubd.mjs",
-    "cli": "node ./bin/tri-agent.mjs"
+    "cli": "node ./bin/tri-agent.mjs",
+    "test": "node --test"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.3",

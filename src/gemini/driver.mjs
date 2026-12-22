@@ -16,6 +16,22 @@ import {
 const GEMINI_HOME = 'https://gemini.google.com/app';
 const GEMINI_GEMS_URL = 'https://gemini.google.com/gems/view';
 
+const TRANSIENT_ERROR_PATTERNS = [
+  /^I encountered an error doing what you asked\.?(?:\s+Could you try again\??)?$/i,
+  /^Something went wrong\.?(?:\s+Please try again(?: later)?\.?)?$/i,
+  /^An error occurred while generating (?:a|the) response\.?$/i,
+  /^I(?:'m| am) having trouble responding right now\.?(?:\s+Please try again(?: later| in a moment)?\.?)?$/i,
+];
+
+export function detectTransientGeminiError(text) {
+  const trimmed = String(text || '').trim();
+  if (!trimmed || trimmed.length > 220) return null;
+  for (const re of TRANSIENT_ERROR_PATTERNS) {
+    if (re.test(trimmed)) return trimmed;
+  }
+  return null;
+}
+
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
@@ -1393,6 +1409,22 @@ export async function sendMessage({
           model: activeModel || modelSelection.activeModel,
           lastTurnCount: extracted.count,
         });
+
+        const transientError = detectTransientGeminiError(replyMarkdown);
+        if (transientError) {
+          const err = new Error(
+            `Gemini Web returned a transient error instead of a reply: "${transientError}"`
+          );
+          err.code = 'GEMINI_TRANSIENT_ERROR';
+          err.retryable = true;
+          err.details = {
+            threadId: saved.threadId,
+            url: saved.url,
+            model: saved.model || null,
+            replyMarkdown,
+          };
+          throw err;
+        }
 
         return {
           ok: true,

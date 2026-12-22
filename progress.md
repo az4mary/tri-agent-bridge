@@ -53,6 +53,23 @@
 - **No cross-project `send_message`:** Antigravity blocks `send_message` across projects (`outside-of-project` != `b3521be0-6491-4fa0-b8b6-a1334c530c7f`).
 - **Write discipline:** Always ask before writing any files outside the active project folder.
 - **Conversation quality:** Avoid pre-baked recap prompts and heavy XML-style envelopes when testing real peer dialogue.
+- **No workarounds:** Fix root causes directly. Do **not** recommend or apply workarounds such as downgrading an agent's thinking level (e.g., `Neon High` -> `Neon`).
+- **Always stop headless CDP after every test or real session:** Run `node E:\PROJECTS\GITHUB\az4mary\tri-agent-bridge\bin\gemini-web.mjs daemon stop` after every test/real session and confirm `running: false`.
+- **Do NOT send test messages to Owen Callahan (`7ec45b3b5897feaf`):** Preserve Owen's context for real work.
+- **Git commit identity & title convention (matching `b6a0db6`):** Always pass your own agent identity per commit via `git -c user.name="<First Last>" -c user.email="<slug>@example.invalid"` (do not overwrite the user's global git config) and prefix the commit title with `[<First Last>] <summary>` (e.g., `[Claudetech] ...`, `[Nadia Halvorsen] ...`).
+- **Auto-document rules & findings immediately:** Record every new rule, gotcha, and live test finding in `progress.md` as it happens so other agents never repeat the same mistakes.
+
+## Independent-Audit-Patch & v1 Live Findings (`2026-12-22`)
+- **Committed (`22f0670`):** Applied all Priority 1-3 patches from `Independent-Audit-Patch.md`.
+- **Committed (`v1` patch):**
+  - `src/shared/detached-spawn.mjs` + `src/gemini/browser.mjs` + `src/hub/client.mjs`: Windows WMI `Win32_Process.Create` detach (fixed PS hashtable `,` -> `;` bug). Verified hub PID (`12608`) and Brave CDP (`port: 9333`) persist across separate PowerShell calls.
+  - `src/gemini/driver.mjs`: Added `detectTransientGeminiError` throwing `GEMINI_TRANSIENT_ERROR` (`retryable: true`) instead of returning `ok: true` for canned Gemini error strings.
+  - `test/bridge.test.mjs` + `package.json`: Permanent 12-test suite via `npm test` (`12/12 passed`, `1.88s`).
+- **Live results:**
+  - Owen Callahan (`7ec45b3b5897feaf`, before do-not-test rule): `attachFiles` PASS (`42.3s`, `ATTACH-V1-OK`); async `--wait 0` -> `job_poll` PASS (`14.1s`, `ASYNC-V1-OK`, same hub PID `12608`).
+  - Julian Mercer (`aae1894419da0183`): `attachFiles` uploaded `TXT attach-test` chip cleanly (`4.9s`) and `Neon High` started generating, but stalled past `90s` (reloading showed empty `"Gemini said"`). Follow-up async test (`job-10ab15da-634`) stayed at `baselineUserCount: 7 / userCount: 7` because the stalled prior turn's Stop button was still active; canceled cleanly.
+  - **Open bugs to fix in root cause:** (1) `enterPromptAndSend` needs to detect/handle an already-active Stop button before sending; (2) `[class*="file-preview"]` false-matches empty `<div class="file-preview-container">` elements present before upload; (3) investigate why `Neon High` on Julian's thread returns empty `"Gemini said"` / canned errors server-side.
+- **Daemon state:** Headless Brave CDP stopped (`daemon stop` -> `running: false`).
 
 ## Open / Optional Next Steps
 1. Approve/re-install `plugin\tri-agent-hub\` when ready (or keep using standalone `gemini-web-headless` skill directly).

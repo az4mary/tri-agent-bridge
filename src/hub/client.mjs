@@ -1,6 +1,6 @@
-import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { spawnDetachedProcess } from '../shared/detached-spawn.mjs';
 import { getHubInfoPath, isProcessAlive, readJsonSafe } from './paths.mjs';
 import { readHubToken } from './security.mjs';
 
@@ -32,12 +32,9 @@ export async function ensureHubRunning({ timeoutMs = 15000 } = {}) {
     return existing;
   }
 
-  const child = spawn(process.execPath, [HUB_DAEMON_SCRIPT], {
-    detached: true,
-    stdio: 'ignore',
+  spawnDetachedProcess(process.execPath, [HUB_DAEMON_SCRIPT], {
     windowsHide: true,
   });
-  child.unref();
 
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {

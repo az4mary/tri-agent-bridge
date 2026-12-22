@@ -1,7 +1,9 @@
-import { spawn, execFileSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
+import { execFileSync } from 'node:child_process';
 import { chromium } from 'playwright-core';
+import { spawnDetachedProcess } from '../shared/detached-spawn.mjs';
 import {
   ensureDataDirs,
   findBraveExecutable,
@@ -220,13 +222,19 @@ export async function ensureHeadlessDaemon({ headless = true, minimized = false,
   }
   args.push('about:blank');
 
-  const child = spawn(bravePath, args, {
-    detached: !foreground,
-    stdio: 'ignore',
-    windowsHide: headless && !minimized,
-  });
-  if (!foreground) {
-    child.unref();
+  let childPid;
+  if (foreground) {
+    const child = spawn(bravePath, args, {
+      detached: false,
+      stdio: 'ignore',
+      windowsHide: headless && !minimized,
+    });
+    childPid = child.pid;
+  } else {
+    const started = spawnDetachedProcess(bravePath, args, {
+      windowsHide: headless && !minimized,
+    });
+    childPid = started.pid;
   }
 
   const deadline = Date.now() + 20000;
@@ -238,14 +246,14 @@ export async function ensureHeadlessDaemon({ headless = true, minimized = false,
   }
 
   if (!version) {
-    killPidTreeWindows(child.pid);
+    killPidTreeWindows(childPid);
     throw new Error(
       `Failed to start Brave CDP daemon on 127.0.0.1:${port} using ${bravePath}. Verify Brave is not holding a lock on ${profileDir}.`
     );
   }
 
   const state = {
-    pid: child.pid,
+    pid: childPid,
     port,
     headless: headless && !minimized,
     minimized: !!minimized,
