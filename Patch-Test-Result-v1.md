@@ -201,3 +201,110 @@ Edited progress.md
 - Zero temporary files created; live findings updated in [progress.md](file:///E:/PROJECTS/GITHUB/az4mary/tri-agent-bridge/progress.md) (uncommitted).
 
 Let me know if you want me to implement those 3 small hardening fixes in [driver.mjs](file:///E:/PROJECTS/GITHUB/az4mary/tri-agent-bridge/src/gemini/driver.mjs) (active Stop-button guard, tighter `attachFiles` preview selector, and `partialLen: 0` before new response mounts) or leave the code as-is and move on to the next step.
+
+---
+
+```terminal
+Analyzed Independent-Audit-Patch-v1.md:L1-66
+Analyzed SKILL.md:L1-109
+Analyzed SKILL.md:L1-62
+Analyzed bridge.test.mjs:L1-244
+Analyzed mcp-shim.mjs:L1-320
+Analyzed gemini.mjs:L1-140
+Ran inspect git status and MCP configs
+Analyzed mcp_servers.md:L1-93
+Analyzed mcp_config.json
+Analyzed mcp_config.json:L1-11
+Analyzed driver.mjs:L1081-1611
+Analyzed tri-agent-hubd.mjs:L1-350
+Analyzed driver.mjs:L1-400
+Analyzed package.json:L1-26
+Ran check node path, repo files, and MCP SDK client
+Analyzed gemini-web.mjs:L175-260
+Edited driver.mjs
+Edited gemini-web.mjs
+Edited gemini.mjs
+Edited tri-agent-hubd.mjs
+Edited tri-agent.mjs
+Edited mcp-shim.mjs
+Edited bridge.test.mjs
+Edited bridge.test.mjs
+Ran run npm test dry-run suite
+
+Applied all three hardening fixes (`waitForIdleComposer` / `GEMINI_BUSY`, tightened `UPLOAD_PREVIEW_SELECTOR`, accurate `partialLen`) plus the `captureResponseMedia` helper across the driver, CLI, hub, and MCP shim; running the expanded 17-test dry-run suite (`npm test`) now.
+
+Edited mcp_config.json
+Analyzed config.toml:L1-136
+Ran start Brave CDP and hub daemons
+
+Dry-run test suite passed (**17/17** via `npm test`), and `tri-agent-hub` is now registered in [mcp_config.json](file:///C:/Users/murad/.gemini/config/mcp_config.json); waiting on initial daemon status before running the live MCP end-to-end test on Julian Mercer.
+
+Ran run live MCP agent_run and job_poll on Julian · Exited with code 1
+
+Registered `tri-agent-hub` in [mcp_config.json](file:///C:/Users/murad/.gemini/config/mcp_config.json) and started both daemons (`tri-agent-hubd` PID `14804`, Brave CDP PID `9556`). Now running the live MCP end-to-end handoff on Julian Mercer (`aae1894419da0183`) — `agent_run` with [README.md](file:///E:/PROJECTS/GITHUB/az4mary/tri-agent-bridge/README.md) attached and `waitMs: 0` returned `job-1184503a-95f` in **78ms**, polling via `job_poll`.
+
+Checked task Run live MCP agent_run and job_poll on Julian
+Timed 1m
+
+Live MCP `job_poll` heartbeats confirm `README.md` uploaded and submitted cleanly (`userCount: 9` vs `baselineUserCount: 8`, `hasStopBtn: true`) and **Fix #3 is verified live** (`partialLen: 0` during thinking across all 4 polls instead of leaking turn #8's length). Waiting for Julian's `Neon High` reply to finish.
+
+Checked task Run live MCP agent_run and job_poll on Julian
+Ran probe Julian live DOM via CDP
+Ran cancel stalled job and inspect hub log · Exited with code 1
+Edited driver.mjs
+Edited bridge.test.mjs
+Ran run npm test and restart tri-agent-hubd · Exited with code 1
+
+Caught and patched an extra root-cause bug in [driver.mjs](file:///E:/PROJECTS/GITHUB/az4mary/tri-agent-bridge/src/gemini/driver.mjs): the 120s stall-reload fired while Julian's `Neon High` turn was still actively generating (`hasStopBtn: true`), which aborted the unpersisted turn and left `waitForStandardReply` looping (`generatingReloadMs` is now `300s`, `!generating` silent-stall reload is `30s`, and a vanished post-reload turn now fails fast with `GEMINI_TURN_NOT_PERSISTED`). Waiting for the updated test run and hub restart to complete.
+
+Analyzed browser.mjs:L1-40
+Ran restart tri-agent-hubd with patched driver.mjs
+Edited bridge.test.mjs
+Ran verify isolated 18/18 dry-run suite
+
+Isolated `GEMINI_CDP_PORT` in [bridge.test.mjs](file:///E:/PROJECTS/GITHUB/az4mary/tri-agent-bridge/test/bridge.test.mjs) and restarted `tri-agent-hubd` (`PID 4324`) with the patched [driver.mjs](file:///E:/PROJECTS/GITHUB/az4mary/tri-agent-bridge/src/gemini/driver.mjs); waiting for the 18-test run to finish before rerunning the live MCP test.
+
+Ran rerun live MCP test on Julian Mercer
+
+**18/18** dry-run tests passed (including `GEMINI_CDP_PORT` isolation while Brave CDP is live). Rerunning the live MCP end-to-end test on Julian Mercer (`aae1894419da0183`) against the patched hub (`PID 4324`) — `agent_run` returned `job-192f4a25-c20` in **47ms**, polling via `job_poll`.
+
+Ran stop daemons and inspect git and scratch state
+Analyzed progress.md:L1-89
+Edited progress.md
+Ran stage files and audit staged diff
+Ran commit locally and run final npm test
+
+Both daemons are stopped (`running: false`) and [progress.md](file:///E:/PROJECTS/GITHUB/az4mary/tri-agent-bridge/progress.md) is updated; staged all 8 task files cleanly (`SECRET_SCAN=CLEAN`), created the local commit, and waiting on the final post-commit `npm test` verification.
+```
+
+All recommended patches, dry-run tests, Antigravity MCP installation, and live end-to-end verification for [Independent-Audit-Patch-v1.md](file:///E:/PROJECTS/GITHUB/az4mary/tri-agent-bridge/Independent-Audit-Patch-v1.md#L39-L66) are complete.
+
+### 1. Patches Implemented
+- **Pre-send active Stop-button guard (`GEMINI_BUSY`):** Added `waitForIdleComposer` in [driver.mjs](file:///E:/PROJECTS/GITHUB/az4mary/tri-agent-bridge/src/gemini/driver.mjs) and wired it into both `enterPromptAndSend` and pre-`attachFiles` in `sendMessage` — briefly waits up to `5s` for an active turn to finish, otherwise throws retryable `GEMINI_BUSY` instead of typing into a locked composer.
+- **Tightened `attachFiles` preview selector:** Removed `[class*="file-preview"]` and `.file-preview` in [driver.mjs](file:///E:/PROJECTS/GITHUB/az4mary/tri-agent-bridge/src/gemini/driver.mjs) (`UPLOAD_PREVIEW_SELECTOR = 'uploader-file-preview, button[aria-label*="Remove file" i]'`) and added visibility + `baselinePreviewCount` tracking so empty `.file-preview-container` elements and prior turns' attachments never false-trigger.
+- **Accurate `partialLen` during thinking:** Updated `waitForStandardReply` `onProgress` in [driver.mjs](file:///E:/PROJECTS/GITHUB/az4mary/tri-agent-bridge/src/gemini/driver.mjs) to emit `partialLen: isNewResponseNode ? extracted.answerText.length : 0` (and gate `isThinkingSpinner` on `isNewResponseNode`).
+- **Additional root-cause bug caught & fixed during live MCP testing:** The old `120s` stall-reload fired `page.reload()` while `hasStopBtn === true` during a long `Neon High` turn, aborting the unpersisted turn and leaving `waitForStandardReply` looping. Separated thresholds (`silentStallReloadMs: 30000` when `!generating`, `generatingReloadMs: 300000` when `generating === true`) and added post-reload vanished-turn fail-fast (`GEMINI_TURN_NOT_PERSISTED`, `retryable: true`).
+- **Media capture helper (Section 3):** Added opt-in `captureResponseMedia` + `inferMediaExtension` in [driver.mjs](file:///E:/PROJECTS/GITHUB/az4mary/tri-agent-bridge/src/gemini/driver.mjs) (supports `data:`, `blob:`, and authenticated `https://` via `page.request.get`; filters out avatars/UI chrome; zero disk writes unless `mediaDir` is explicitly supplied) and wired `mediaDir` / `--media-dir` through [gemini-web.mjs](file:///E:/PROJECTS/GITHUB/az4mary/tri-agent-bridge/bin/gemini-web.mjs), [gemini.mjs](file:///E:/PROJECTS/GITHUB/az4mary/tri-agent-bridge/src/hub/adapters/gemini.mjs), [tri-agent-hubd.mjs](file:///E:/PROJECTS/GITHUB/az4mary/tri-agent-bridge/bin/tri-agent-hubd.mjs), [tri-agent.mjs](file:///E:/PROJECTS/GITHUB/az4mary/tri-agent-bridge/bin/tri-agent.mjs), and [mcp-shim.mjs](file:///E:/PROJECTS/GITHUB/az4mary/tri-agent-bridge/bin/mcp-shim.mjs).
+
+### 2. Dry-Run Test Suite (`npm test`)
+- Expanded [bridge.test.mjs](file:///E:/PROJECTS/GITHUB/az4mary/tri-agent-bridge/test/bridge.test.mjs) from `12` to **`18/18` passing tests** (`0` fail, `0` skipped, verified again post-commit):
+  - Covers `GEMINI_BUSY` guard, tightened `attachFiles` selector + spinner wait, `partialLen: 0` before `<model-response>` mounts, no mid-generation reload + `GEMINI_TURN_NOT_PERSISTED` fail-fast, `captureResponseMedia` (`data:` PNG + `https:` MP4 + no-op), real stdio MCP `tools/list` schema check against [mcp-shim.mjs](file:///E:/PROJECTS/GITHUB/az4mary/tri-agent-bridge/bin/mcp-shim.mjs), and isolated `GEMINI_CDP_PORT=19333` so tests stay deterministic even while Brave CDP is live.
+
+### 3. Antigravity MCP Install & Live End-to-End Test
+- **Installed globally:** Registered `tri-agent-hub` in [mcp_config.json](file:///C:/Users/murad/.gemini/config/mcp_config.json) (`MCP_CONFIG_VALID=true`) pointing to `C:\Program Files\nodejs\node.exe` → `E:\PROJECTS\GITHUB\az4mary\tri-agent-bridge\bin\mcp-shim.mjs --caller=antigravity`.
+  - *UI reload note:* In Antigravity Desktop, click **Reload** in **Additional Options (...) > MCP Servers** (or start a fresh chat) so the UI injects the newly registered MCP tools into future sessions. ([SKILL.md](file:///C:/Users/murad/.gemini/config/skills/gemini-web-headless/SKILL.md) and staged [plugin/tri-agent-hub](file:///E:/PROJECTS/GITHUB/az4mary/tri-agent-bridge/plugin/tri-agent-hub) were left untouched.)
+- **Live MCP end-to-end test on Julian Mercer (`aae1894419da0183`, `Neon High`):**
+  - Spawned the exact command/args loaded from [mcp_config.json](file:///C:/Users/murad/.gemini/config/mcp_config.json) over stdio MCP (`@modelcontextprotocol/sdk` → [mcp-shim.mjs](file:///E:/PROJECTS/GITHUB/az4mary/tri-agent-bridge/bin/mcp-shim.mjs) → [tri-agent-hubd.mjs](file:///E:/PROJECTS/GITHUB/az4mary/tri-agent-bridge/bin/tri-agent-hubd.mjs) `PID 4324` → Brave CDP port `9333` → Gemini Web).
+  - `agent_run` (`attachments: ["README.md"]`, `waitMs: 0`) returned `job-192f4a25-c20` (`status: "running"`) in **`47ms`**.
+  - `job_poll` verified **`partialLen: 0`** during thinking (`THINKING_PARTIAL_LENS: [0]`) and completed in **`35.65s`** (`nativeId: "aae1894419da0183"`, `modelCount: 9`, accurate 2-bullet summary of [README.md](file:///E:/PROJECTS/GITHUB/az4mary/tri-agent-bridge/README.md), `Status: MCP-V1-OK.`) with hub `PID 4324` unchanged.
+
+### 4. Local Commit, Cleanup & Daemon Status
+- **Local commit (per [agent-git-commit-push/SKILL.md](file:///C:/Users/murad/.gemini/config/skills/agent-git-commit-push/SKILL.md)):**
+  - **SHA:** `55d7aea` (`55d7aeaca9642e80fe455530996cdcce77f6dce7`) on `master` (`master...origin/master [ahead 1]`)
+  - **Title:** `[Nadia Halvorsen] Harden Gemini driver, add media capture, and verify MCP E2E`
+  - **Author / Commit:** `Nadia Halvorsen <nadia-halvorsen@example.invalid>`
+  - **Files (8):** `bin/gemini-web.mjs`, `bin/mcp-shim.mjs`, `bin/tri-agent-hubd.mjs`, `bin/tri-agent.mjs`, `progress.md`, `src/gemini/driver.mjs`, `src/hub/adapters/gemini.mjs`, `test/bridge.test.mjs` (`+742/-38`, secret scan clean)
+  - **Push status:** Committed locally only — let me know when you want me to push `master` to `origin`.
+- **Daemons & workspace:** Both `tri-agent-hubd` (`PID 4324`) and headless Brave CDP stopped (`running: false`, `profileLockedByExternalProcess: false`), working tree clean, `scratch\` empty (`0` files), and [progress.md](file:///E:/PROJECTS/GITHUB/az4mary/tri-agent-bridge/progress.md) updated.
+
+<!-- GOAL_COMPLETE -->
