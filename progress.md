@@ -1,14 +1,14 @@
-# Tri-Agent Bridge — Pre-Compaction Checkpoint #4
+# Tri-Agent Bridge — Pre-Compaction Checkpoint #5
 
 ## Current State Snapshot
 - **Project Root (Permanent):** `E:\PROJECTS\GITHUB\az4mary\tri-agent-bridge` (Node.js `v22.23.1`, npm `10.9.8`, ESM, PowerShell 5.1)
 - **Dedicated Brave Profile (excluded from Git):** `C:\Users\murad\AppData\Local\tri-agent-bridge\brave-gemini-profile` (Google AI Pro `Nano Real Invest`)
-- **Runtime State:** Clean — `0` active `tri-agent-hubd`, background tasks, subagents, or `scratch\` artifacts.
-- **Pre-Compact Metrics (`2026-12-20 02:12`):**
-  - Context Window: `27% used` (`138.6K / 512K` — Instructions/tools `20.1K`, Conversation `118.5K`, Free `373.4K`)
-  - Quota: Gemini Weekly `10% left` (resets `2d 5h`), 5h `94% left` (resets `4h 24m`); Claude/GPT Weekly `43% left` (resets `4d 4h`), 5h `100% left`
-  - Compaction count: `3` done -> running **#4** (fresh-chat reset strongly recommended before substantial new work)
-- **Git `master`:** Clean at `c8e9297` (`origin/master`; prior `a5fbafb`, `955040f`, `df2bd9a`, `b9e4062`, `32fb96b`, `07c8de5`, `2c29539`).
+- **Runtime State:** Clean — `0` active background tasks/subagents, `scratch\` empty (`0` files).
+- **Pre-Compact Metrics (`2026-12-21 19:11`):**
+  - Context Window: `22% used` (`110.2K / 512K` — Instructions/tools `19.9K`, Conversation `90.4K`, Free `401.8K`)
+  - Quota: Gemini Weekly `5% left` (resets `12h 35m`), 5h `100% left`; Claude/GPT Weekly `43% left` (resets `2d 11h`), 5h `100% left`
+  - Compaction count: `4` done -> running **#5** (fresh-chat reset strongly recommended before substantial new work)
+- **Git `master`:** Clean at `254fe7f` (`origin/master`; prior `323c6c5`, `b6a0db6`, `f464442`, `26e4f22`, `c8e9297`, `a5fbafb`).
 
 ## Original `/grill-me` Topology (`step_index: 17`)
 - `A1: (Recommended) Bidirectional Antigravity <-> Codex + shared Gemini Web bridge — Antigravity and Codex can each message/delegate to the other and call Gemini Web via a shared local CLI/MCP hub`
@@ -58,7 +58,10 @@
 1. Approve/re-install `plugin\tri-agent-hub\` when ready (or keep using standalone `gemini-web-headless` skill directly).
 2. Optional: consider raising/auto-refreshing Antigravity's `LEASE_TTL_MS` (2 min) for multi-minute Gemini broker turns, and rotating Gemini Web threads after ~20 messages to avoid SSE drops.
 
-## Cleanup Log (`2026-12-20`)
+## Cleanup Log (`2026-12-20`–`2026-12-21`)
 - Deleted legacy duplicate repo `C:\Users\murad\.gemini\antigravity\scratch\tri-agent-bridge` (old snapshot at `32fb96b`).
 - Removed empty `scripts\` directory in `E:\PROJECTS\GITHUB\az4mary\tri-agent-bridge`.
 - Verified `C:\Users\murad\.codex\config.toml` points to `E:\PROJECTS\GITHUB\az4mary\tri-agent-bridge\bin\mcp-shim.mjs` and conversation `scratch\` is empty.
+- Updated & cleaned global `C:\Users\murad\.gemini\config\skills\gemini-web-headless\SKILL.md` (zero `tri-agent-hub`/`tri-agent.mjs`/`hub.token` mentions; rolled back temporary standalone copy so only `SKILL.md` remains, pointing to `E:\PROJECTS\GITHUB\az4mary\tri-agent-bridge\bin\gemini-web.mjs`).
+- Fixed `src\gemini\driver.mjs` (`323c6c5`): handles 10-turn DOM virtualization (`userTurnAdvanced`, `answerChangedFromBaseline`, `sawGenerating`) and checks `isThinkingSpinner` visibility; verified Owen Callahan (`7ec45b3b5897feaf`) round-trip in **`16.2s`**.
+- **Open issue on Julian Mercer (`aae1894419da0183`):** Live reload screenshot proved `Hello Julian Mercer...` was not persisted server-side (4 turns ending on Julian's completed top-5 AI news reply to Nadia Halvorsen), while stale tab reuse showed unpersisted local DOM text in `read`. Fix stale tab reuse / unpersisted-turn handling in `browser.mjs` / `driver.mjs` next (also note repo has newer commit `254fe7f [User] Implement Independent Audit Patch with multiple fixes`).
