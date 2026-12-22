@@ -71,7 +71,7 @@ server.tool(
     projectId: z.string().optional(),
     cwd: z.string().optional(),
     model: z.string().optional(),
-    thinkingLevel: z.enum(['low', 'medium', 'high']).optional(),
+    thinkingLevel: z.enum(['low', 'medium', 'high', 'xhigh']).optional(),
     deepResearch: z.boolean().optional(),
     attachments: z.array(z.string()).optional(),
     allowWrite: z.boolean().optional().default(false),
@@ -92,7 +92,7 @@ server.tool(
         method: 'POST',
         caller,
         body: args,
-        timeoutMs: Math.max(30000, (args.waitMs || 25000) + 15000),
+        timeoutMs: Math.max(30000, (args.waitMs ?? 25000) + 15000),
       });
       return asToolResult(data);
     } catch (err) {
@@ -220,11 +220,12 @@ server.tool(
     initiator: z.enum(['codex', 'antigravity', 'gemini']).optional().default('gemini'),
     initiatorThreadId: z.string().optional(),
     initiatorModel: z.string().optional(),
-    initiatorThinkingLevel: z.enum(['low', 'medium', 'high']).optional(),
+    initiatorThinkingLevel: z.enum(['low', 'medium', 'high', 'xhigh']).optional(),
     defaultPeerTarget: z.enum(['codex', 'antigravity', 'gemini']).optional(),
     defaultPeerThreadId: z.string().optional(),
     defaultPeerModel: z.string().optional(),
     defaultPeerProjectId: z.string().optional(),
+    defaultPeerCwd: z.string().optional(),
     maxTurns: z.number().int().min(1).max(50).optional().default(6),
     allowWrite: z.boolean().optional().default(false),
     waitMs: z.number().int().min(0).max(45000).optional().default(0),

@@ -135,8 +135,8 @@ function isPidAlive(pid) {
   try {
     process.kill(pid, 0);
     return true;
-  } catch {
-    return false;
+  } catch (err) {
+    return err?.code === 'EPERM';
   }
 }
 
@@ -144,25 +144,41 @@ export async function withBrowserLock(fn, { timeoutMs = 120000 } = {}) {
   ensureDataDirs();
   const lockPath = getLockFilePath();
   const deadline = Date.now() + timeoutMs;
+  const ownerId = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
   while (true) {
     try {
       const fd = fs.openSync(lockPath, 'wx');
-      fs.writeFileSync(
-        fd,
-        JSON.stringify({ pid: process.pid, acquiredAt: new Date().toISOString() }),
-        'utf8'
-      );
-      fs.closeSync(fd);
+      try {
+        fs.writeFileSync(
+          fd,
+          JSON.stringify({ pid: process.pid, ownerId, acquiredAt: new Date().toISOString() }),
+          'utf8'
+        );
+      } finally {
+        fs.closeSync(fd);
+      }
       break;
     } catch (err) {
       if (err.code !== 'EEXIST') throw err;
-      // Check stale lock
+
+      let stat = null;
+      try {
+        stat = fs.statSync(lockPath);
+      } catch {
+        continue; // Lock was just released
+      }
+
       const info = readJsonSafe(lockPath, null);
-      const staleByPid = info && info.pid && !isPidAlive(info.pid);
-      const staleByAge =
-        !info || (info.acquiredAt && Date.now() - Date.parse(info.acquiredAt) > 35 * 60 * 1000);
-      if (staleByPid || staleByAge) {
+      const ageMs = Date.now() - stat.mtimeMs;
+      const staleByPid = Boolean(info?.pid && !isPidAlive(info.pid));
+      // Only treat an unreadable/empty lock as stale after 5s so we never steal a lock mid-write
+      const staleByCorrupt = !info && ageMs > 5000;
+      const staleByAge = Boolean(
+        info?.acquiredAt && Date.now() - Date.parse(info.acquiredAt) > 35 * 60 * 1000
+      );
+
+      if (staleByPid || staleByCorrupt || staleByAge) {
         try {
           fs.unlinkSync(lockPath);
         } catch {
@@ -184,7 +200,7 @@ export async function withBrowserLock(fn, { timeoutMs = 120000 } = {}) {
   } finally {
     try {
       const info = readJsonSafe(lockPath, null);
-      if (!info || info.pid === process.pid) {
+      if (info?.ownerId === ownerId) {
         fs.unlinkSync(lockPath);
       }
     } catch {

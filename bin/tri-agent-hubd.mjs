@@ -432,6 +432,7 @@ const server = http.createServer(async (req, res) => {
           defaultPeerThreadId: body.defaultPeerThreadId,
           defaultPeerModel: body.defaultPeerModel,
           defaultPeerProjectId: body.defaultPeerProjectId,
+          defaultPeerCwd: body.defaultPeerCwd ?? body.cwd,
           maxTurns: body.maxTurns,
           allowWrite: body.allowWrite === true,
         });

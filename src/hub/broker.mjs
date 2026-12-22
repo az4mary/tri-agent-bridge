@@ -498,7 +498,7 @@ export class EnvelopeBroker {
         threadId: params.threadId,
         cwd: params.cwd,
         model: params.model,
-        effort: params.effort,
+        effort: params.effort ?? params.thinkingLevel,
         allowWrite: effectiveAllowWrite,
         signal,
         onStarted,
@@ -534,6 +534,7 @@ export class EnvelopeBroker {
     defaultPeerThreadId = null,
     defaultPeerModel = null,
     defaultPeerProjectId = null,
+    defaultPeerCwd = null,
     maxTurns = 6,
     allowWrite = false,
     signal,
@@ -557,6 +558,7 @@ export class EnvelopeBroker {
     this._assertAllowWriteAuthorized(normalizedAllowWrite, {
       target: defaultPeerTarget || initiator,
       projectId: defaultPeerProjectId,
+      cwd: defaultPeerCwd,
       phase: 'session_start',
     });
 
@@ -578,6 +580,7 @@ export class EnvelopeBroker {
       defaultPeerThreadId: defaultPeerThreadId || null,
       defaultPeerModel: defaultPeerModel || null,
       defaultPeerProjectId: defaultPeerProjectId || null,
+      defaultPeerCwd: defaultPeerCwd || null,
       turns: 0,
       maxTurns: parsedMaxTurns,
       allowWrite: normalizedAllowWrite,
@@ -758,7 +761,7 @@ export class EnvelopeBroker {
             projectId: peerProjectId,
             model: peerModel,
             thinkingLevel: attrs.thinkingLevel || undefined,
-            cwd: attrs.cwd || undefined,
+            cwd: attrs.cwd || (useDefaultPeerMeta ? session.defaultPeerCwd : null) || undefined,
           },
           session,
           signal,

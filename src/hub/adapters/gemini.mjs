@@ -13,7 +13,7 @@ export class GeminiAdapter {
     try {
       const daemon = await getDaemonStatus();
       return {
-        available: true,
+        available: Boolean(daemon?.running),
         daemonRunning: Boolean(daemon?.running),
         port: daemon?.port || null,
         activeJobs: this.activeJobs,
@@ -75,7 +75,7 @@ export class GeminiAdapter {
       });
 
       const nativeId = res.threadId || res.url || threadId;
-      if (nativeId) {
+      if (nativeId && !threadId) {
         this.registry.createThread({
           target: 'gemini',
           nativeId,
@@ -87,6 +87,7 @@ export class GeminiAdapter {
       return {
         target: 'gemini',
         threadId: res.threadId || threadId,
+        nativeId: nativeId || null,
         url: res.url || null,
         model: res.model || model || null,
         thinkingLevel: res.thinkingLevel || thinkingLevel || null,

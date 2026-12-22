@@ -614,20 +614,39 @@ async function attachFiles(page, filePaths) {
     }
   }
 
-  // Wait for upload preview chips / spinners to finish (up to 60s)
+  // Wait for upload preview chips to appear and all spinners to finish (up to 60s)
   const deadline = Date.now() + 60000;
-  await sleep(1000);
+  const minSettleAt = Date.now() + 2500;
+  let sawPreviewOrSpinner = false;
+  let uploadCompleted = false;
+
+  await sleep(600);
   while (Date.now() < deadline) {
-    const uploading = await page
+    const state = await page
       .evaluate(() => {
         const spinners = document.querySelectorAll(
           'uploader-file-preview mat-progress-spinner, uploader-file-preview [role="progressbar"], .file-preview [aria-busy="true"], [class*="upload"] [role="progressbar"]'
         );
-        return spinners.length > 0;
+        const previews = document.querySelectorAll(
+          'uploader-file-preview, .file-preview, [class*="file-preview"], button[aria-label*="Remove file" i]'
+        );
+        return { uploading: spinners.length > 0, previewCount: previews.length };
       })
-      .catch(() => false);
-    if (!uploading) break;
+      .catch(() => ({ uploading: false, previewCount: 0 }));
+
+    if (state.uploading || state.previewCount > 0) {
+      sawPreviewOrSpinner = true;
+    }
+
+    if (!state.uploading && (sawPreviewOrSpinner || Date.now() >= minSettleAt)) {
+      uploadCompleted = true;
+      break;
+    }
     await sleep(400);
+  }
+
+  if (!uploadCompleted) {
+    throw new Error(`Timed out after 60000ms waiting for file upload to finish (${resolved.length} file(s)).`);
   }
 
   return resolved;
@@ -669,17 +688,45 @@ async function enterPromptAndSend(page, promptBox, prompt) {
   const sendBtn = await firstVisibleLocator(page, SEND_SELECTORS, 6000);
   if (sendBtn) {
     const deadline = Date.now() + 10000;
+    let isEnabled = false;
     while (Date.now() < deadline) {
       const disabled = await sendBtn
         .evaluate((el) => el.disabled || el.getAttribute('aria-disabled') === 'true')
-        .catch(() => false);
-      if (!disabled) break;
+        .catch(() => true);
+      if (!disabled) {
+        isEnabled = true;
+        break;
+      }
       await sleep(200);
+    }
+    if (!isEnabled) {
+      throw new Error('Gemini send button remained disabled after 10000ms (check prompt or attachment state).');
     }
     await sendBtn.click();
   } else {
     await promptBox.focus();
     await page.keyboard.press('Enter');
+  }
+
+  // Confirm submission took effect (composer cleared or generating started)
+  const submitDeadline = Date.now() + 5000;
+  let submitted = false;
+  while (Date.now() < submitDeadline) {
+    const [boxLen, generating] = await Promise.all([
+      promptBox
+        .evaluate((el) => (el.innerText || el.textContent || '').trim().length)
+        .catch(() => 0),
+      isGenerating(page),
+    ]);
+    if (boxLen === 0 || generating) {
+      submitted = true;
+      break;
+    }
+    await sleep(200);
+  }
+  if (!submitted) {
+    await promptBox.focus().catch(() => {});
+    await page.keyboard.press('Enter').catch(() => {});
   }
 }
 
@@ -863,12 +910,13 @@ async function waitForStandardReply(
       sawStart = true;
     }
 
-    // If the action bar is rendered and no Stop button is visible, do not let a stale spinner hang forever.
-    const stillWorking = generating || (extracted.isThinkingSpinner && !extracted.hasActionBar);
+    // Only let an action bar override a thinking spinner if we're actually looking at a new response
+    const isNewResponseNode = extracted.count > baselineCount || answerChangedFromBaseline;
+    const stillWorking = generating || (extracted.isThinkingSpinner && !(extracted.hasActionBar && isNewResponseNode));
     const hasNewAnswer =
       (extracted.count > baselineCount && extracted.answerText.length > 0) ||
       (userTurnAdvanced && answerChangedFromBaseline) ||
-      (sawGenerating && !generating && extracted.hasActionBar && extracted.answerText.length > 0);
+      (sawGenerating && !generating && extracted.hasActionBar && isNewResponseNode && extracted.answerText.length > 0);
     const snapshot = `${extracted.count}:${extracted.answerHtml.length}:${extracted.answerText.slice(-120)}`;
     const activitySig = `${extracted.count}:${extracted.answerHtml.length}:${extracted.thoughtsHtml.length}`;
 
@@ -896,9 +944,9 @@ async function waitForStandardReply(
     // Safe silent SSE stall recovery: ONLY reload once userCount has persisted on a saved thread URL
     if (
       reloadAttempts < 1 &&
-      userCount > baselineUserCount &&
+      (userCount > baselineUserCount || userTurnAdvanced) &&
       extracted.count <= baselineCount &&
-      extracted.answerText.length === 0 &&
+      !answerChangedFromBaseline &&
       !extracted.thoughtsHtml &&
       !extracted.isThinkingSpinner &&
       extractThreadIdFromUrl(page.url()) &&
@@ -917,6 +965,8 @@ async function waitForStandardReply(
       }
       await page.reload({ waitUntil: 'domcontentloaded', timeout: 45000 }).catch(() => {});
       await page.waitForSelector('user-query, model-response', { timeout: 15000 }).catch(() => {});
+      lastSnapshot = '';
+      stableSince = null;
       lastActivityAt = Date.now();
       continue;
     }
