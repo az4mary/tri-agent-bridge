@@ -58,8 +58,6 @@
 - **Do NOT send test messages to Owen Callahan (`7ec45b3b5897feaf`):** Preserve Owen's context for real work.
 - **Git commit identity & title convention (matching `b6a0db6`):** Always pass your own agent identity per commit via `git -c user.name="<First Last>" -c user.email="<slug>@example.invalid"` (do not overwrite the user's global git config) and prefix the commit title with `[<First Last>] <summary>` (e.g., `[Claudetech] ...`, `[Nadia Halvorsen] ...`).
 - **Auto-document rules & findings immediately:** Record every new rule, gotcha, and live test finding in `progress.md` as it happens so other agents never repeat the same mistakes.
-- **Writing skills:** When asked to write a skill, use the `task-to-skill` skill and say so explicitly in the reply. Follow the Agent Skills specification (https://agentskills.io/specification); state plainly whether you checked the live spec or only applied the known rules locally.
-- **Skill drafts:** `agent-git-commit-push` draft lives in `E:\PROJECTS\GITHUB\az4mary\Agent_Skills\.agents\skills\agent-git-commit-push\SKILL.md` (not installed in any client).
 
 ## Independent-Audit-Patch & v1 Live Findings (`2026-12-22`)
 - **Committed (`22f0670`):** Applied all Priority 1-3 patches from `Independent-Audit-Patch.md`.
