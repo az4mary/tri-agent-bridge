@@ -74,6 +74,7 @@ server.tool(
     thinkingLevel: z.enum(['low', 'medium', 'high', 'xhigh']).optional(),
     deepResearch: z.boolean().optional(),
     attachments: z.array(z.string()).optional(),
+    mediaDir: z.string().optional(),
     allowWrite: z.boolean().optional().default(false),
     readOnlyPrefix: z.boolean().optional().default(true),
     allowSelf: z.boolean().optional().default(false),

@@ -561,7 +561,60 @@ async function activateDeepResearch(page) {
   return { activated: true, via: 'upload-and-tools-submenu' };
 }
 
-async function attachFiles(page, filePaths) {
+export const UPLOAD_PREVIEW_SELECTOR =
+  'uploader-file-preview, button[aria-label*="Remove file" i]';
+
+export const UPLOAD_SPINNER_SELECTOR =
+  'uploader-file-preview mat-progress-spinner, uploader-file-preview [role="progressbar"], [class*="upload"] [role="progressbar"]';
+
+export function inferMediaExtension(mimeType = '', url = '', kind = 'image') {
+  const mime = String(mimeType || '').split(';')[0].trim().toLowerCase();
+  const map = {
+    'image/png': '.png',
+    'image/jpeg': '.jpg',
+    'image/jpg': '.jpg',
+    'image/webp': '.webp',
+    'image/gif': '.gif',
+    'image/avif': '.avif',
+    'video/mp4': '.mp4',
+    'video/webm': '.webm',
+    'video/quicktime': '.mov',
+  };
+  if (map[mime]) return map[mime];
+  try {
+    const cleanPath = new URL(url).pathname;
+    const ext = path.extname(cleanPath).toLowerCase();
+    if (/^\.(png|jpe?g|webp|gif|avif|mp4|webm|mov)$/.test(ext)) {
+      return ext === '.jpeg' ? '.jpg' : ext;
+    }
+  } catch {
+    // ignore non-URL strings (data:/blob:)
+  }
+  return kind === 'video' ? '.mp4' : '.png';
+}
+
+export async function waitForIdleComposer(page, { waitMs = 5000, pollMs = 300, signal = null } = {}) {
+  const startedAt = Date.now();
+  throwIfAborted(signal);
+  if (!(await isGenerating(page))) {
+    return { busy: false, waitedMs: 0 };
+  }
+  const deadline = startedAt + Math.max(0, waitMs);
+  while (Date.now() < deadline) {
+    await sleepAbortable(Math.min(pollMs, Math.max(10, deadline - Date.now())), signal);
+    if (!(await isGenerating(page))) {
+      return { busy: false, waitedMs: Date.now() - startedAt };
+    }
+  }
+  const err = new Error(
+    `Gemini thread is already generating a response (Stop button still active after ${waitMs}ms); aborting send instead of typing into a locked composer.`
+  );
+  err.code = 'GEMINI_BUSY';
+  err.retryable = true;
+  throw err;
+}
+
+export async function attachFiles(page, filePaths) {
   if (!filePaths || filePaths.length === 0) return [];
   const resolved = filePaths.map((p) => {
     const abs = path.resolve(p);
@@ -570,6 +623,20 @@ async function attachFiles(page, filePaths) {
     }
     return abs;
   });
+
+  // Measure visible preview chips before upload so prior turns or stale chips never false-trigger
+  const baselinePreviewCount = await page
+    .evaluate((sel) => {
+      const isVis = (el) => {
+        if (!el) return false;
+        const r = el.getBoundingClientRect ? el.getBoundingClientRect() : { width: 1, height: 1 };
+        if (r.width === 0 || r.height === 0) return false;
+        const cs = typeof getComputedStyle === 'function' ? getComputedStyle(el) : null;
+        return !cs || (cs.display !== 'none' && cs.visibility !== 'hidden' && cs.opacity !== '0');
+      };
+      return Array.from(document.querySelectorAll(sel)).filter(isVis).length;
+    }, UPLOAD_PREVIEW_SELECTOR)
+    .catch(() => 0);
 
   // 2026 UI: Click "Upload & tools" (+) -> "Upload files" -> filechooser (handles docs, code, PDFs, images cleanly)
   const plusBtn = await firstVisibleLocator(
@@ -639,18 +706,24 @@ async function attachFiles(page, filePaths) {
   await sleep(600);
   while (Date.now() < deadline) {
     const state = await page
-      .evaluate(() => {
-        const spinners = document.querySelectorAll(
-          'uploader-file-preview mat-progress-spinner, uploader-file-preview [role="progressbar"], .file-preview [aria-busy="true"], [class*="upload"] [role="progressbar"]'
-        );
-        const previews = document.querySelectorAll(
-          'uploader-file-preview, .file-preview, [class*="file-preview"], button[aria-label*="Remove file" i]'
-        );
-        return { uploading: spinners.length > 0, previewCount: previews.length };
-      })
+      .evaluate(
+        ({ spinnerSel, previewSel }) => {
+          const isVis = (el) => {
+            if (!el) return false;
+            const r = el.getBoundingClientRect ? el.getBoundingClientRect() : { width: 1, height: 1 };
+            if (r.width === 0 || r.height === 0) return false;
+            const cs = typeof getComputedStyle === 'function' ? getComputedStyle(el) : null;
+            return !cs || (cs.display !== 'none' && cs.visibility !== 'hidden' && cs.opacity !== '0');
+          };
+          const spinners = Array.from(document.querySelectorAll(spinnerSel)).filter(isVis);
+          const previews = Array.from(document.querySelectorAll(previewSel)).filter(isVis);
+          return { uploading: spinners.length > 0, previewCount: previews.length };
+        },
+        { spinnerSel: UPLOAD_SPINNER_SELECTOR, previewSel: UPLOAD_PREVIEW_SELECTOR }
+      )
       .catch(() => ({ uploading: false, previewCount: 0 }));
 
-    if (state.uploading || state.previewCount > 0) {
+    if (state.uploading || state.previewCount > baselinePreviewCount) {
       sawPreviewOrSpinner = true;
     }
 
@@ -668,7 +741,15 @@ async function attachFiles(page, filePaths) {
   return resolved;
 }
 
-async function enterPromptAndSend(page, promptBox, prompt) {
+export async function enterPromptAndSend(
+  page,
+  promptBox,
+  prompt,
+  { idleWaitMs = 5000, signal = null } = {}
+) {
+  // Pre-send guard: refuse to type into a locked composer while a prior turn is still generating
+  await waitForIdleComposer(page, { waitMs: idleWaitMs, signal });
+
   const tryInsert = async (targetBox) => {
     await targetBox.click({ force: true });
     await sleep(200);
@@ -746,7 +827,7 @@ async function enterPromptAndSend(page, promptBox, prompt) {
   }
 }
 
-async function isGenerating(page) {
+export async function isGenerating(page) {
   for (const sel of STOP_SELECTORS) {
     try {
       const loc = page.locator(sel).first();
@@ -875,12 +956,151 @@ async function extractLatestResponseRaw(page, { preferImmersive = false } = {}) 
   }, { preferImmersive });
 }
 
-async function waitForStandardReply(
+export async function captureResponseMedia(page, { mediaDir = null, threadId = 'gemini', turnCount = 0 } = {}) {
+  if (!mediaDir) return [];
+
+  const candidates = await page
+    .evaluate(() => {
+      const responses = Array.from(document.querySelectorAll('model-response'));
+      if (responses.length === 0) return [];
+      const last = responses[responses.length - 1];
+
+      const isExcluded = (el) =>
+        !!el.closest(
+          'model-thoughts, .thoughts-container, .thought-container, message-actions, .response-footer, .buttons-container, tts-control, bard-avatar, [data-test-id*="avatar" i]'
+        );
+
+      const isIgnoredUrl = (src) =>
+        !src ||
+        /^data:image\/svg\+xml/i.test(src) ||
+        /googleusercontent\.com\/a\//i.test(src) ||
+        /\/_\/static\//i.test(src) ||
+        /fonts\.gstatic\.com/i.test(src);
+
+      const items = [];
+      const seen = new Set();
+
+      for (const video of Array.from(last.querySelectorAll('video'))) {
+        if (isExcluded(video)) continue;
+        const src =
+          video.currentSrc ||
+          video.getAttribute('src') ||
+          video.querySelector('source')?.getAttribute('src') ||
+          '';
+        if (!src || seen.has(src)) continue;
+        seen.add(src);
+        const r = video.getBoundingClientRect ? video.getBoundingClientRect() : { width: 0, height: 0 };
+        items.push({
+          type: 'video',
+          src,
+          mimeType: video.querySelector('source')?.getAttribute('type') || '',
+          width: video.videoWidth || Math.round(r.width) || null,
+          height: video.videoHeight || Math.round(r.height) || null,
+          alt: video.getAttribute('aria-label') || '',
+        });
+      }
+
+      for (const img of Array.from(last.querySelectorAll('img'))) {
+        if (isExcluded(img)) continue;
+        const src = img.currentSrc || img.getAttribute('src') || '';
+        if (isIgnoredUrl(src) || seen.has(src)) continue;
+        const r = img.getBoundingClientRect ? img.getBoundingClientRect() : { width: 0, height: 0 };
+        const w = Math.max(img.naturalWidth || 0, Math.round(r.width) || 0);
+        const h = Math.max(img.naturalHeight || 0, Math.round(r.height) || 0);
+        const inGeneratedContainer = !!img.closest(
+          'generated-image, single-image, .generated-image, [class*="generated-image"], [class*="image-container"]'
+        );
+        if (!inGeneratedContainer && (w < 128 || h < 128)) continue;
+        seen.add(src);
+        items.push({
+          type: 'image',
+          src,
+          mimeType: '',
+          width: w || null,
+          height: h || null,
+          alt: (img.getAttribute('alt') || '').trim(),
+        });
+      }
+
+      return items;
+    })
+    .catch(() => []);
+
+  if (!candidates || candidates.length === 0) return [];
+
+  const targetDir = path.resolve(mediaDir);
+  fs.mkdirSync(targetDir, { recursive: true });
+  const safeThread = String(threadId || 'gemini').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48) || 'gemini';
+  const stamp = Date.now();
+  const saved = [];
+
+  for (let i = 0; i < candidates.length; i++) {
+    const item = candidates[i];
+    try {
+      let buf = null;
+      let mimeType = item.mimeType || '';
+
+      if (item.src.startsWith('data:')) {
+        const m = item.src.match(/^data:([^;,]+)?(?:;charset=[^;,]+)?;base64,(.+)$/i);
+        if (!m) continue;
+        mimeType = m[1] || mimeType;
+        buf = Buffer.from(m[2], 'base64');
+      } else if (item.src.startsWith('blob:')) {
+        const fetched = await page.evaluate(async (blobUrl) => {
+          const resp = await fetch(blobUrl);
+          const blob = await resp.blob();
+          const ab = await blob.arrayBuffer();
+          const bytes = new Uint8Array(ab);
+          let binary = '';
+          for (let j = 0; j < bytes.length; j += 0x8000) {
+            binary += String.fromCharCode(...bytes.subarray(j, j + 0x8000));
+          }
+          return { mimeType: blob.type || '', base64: btoa(binary) };
+        }, item.src);
+        mimeType = fetched.mimeType || mimeType;
+        buf = Buffer.from(fetched.base64, 'base64');
+      } else if (/^https?:\/\//i.test(item.src) && page.request?.get) {
+        const resp = await page.request.get(item.src, { timeout: 60000 });
+        if (!resp.ok()) continue;
+        const headers = typeof resp.headers === 'function' ? resp.headers() : {};
+        mimeType = headers['content-type'] || headers['Content-Type'] || mimeType;
+        buf = await resp.body();
+      } else {
+        continue;
+      }
+
+      if (!buf || buf.length === 0) continue;
+      const ext = inferMediaExtension(mimeType, item.src, item.type);
+      const filename = `${safeThread}-turn${turnCount}-media${i + 1}-${stamp}${ext}`;
+      const outPath = path.join(targetDir, filename);
+      fs.writeFileSync(outPath, buf);
+
+      saved.push({
+        path: outPath,
+        type: item.type,
+        mimeType: String(mimeType || '').split(';')[0].trim() || null,
+        width: item.width,
+        height: item.height,
+        alt: item.alt || null,
+        bytes: buf.length,
+        sourceUrl: item.src.startsWith('data:') ? 'data:...' : item.src,
+      });
+    } catch {
+      // Do not discard replyMarkdown if a single media download fails
+    }
+  }
+
+  return saved;
+}
+
+export async function waitForStandardReply(
   page,
   baselineCount,
   {
     timeoutMs = 420000,
     stabilityMs = 2000,
+    silentStallReloadMs = 30000,
+    generatingReloadMs = 300000,
     baselineUserCount = 0,
     baselineLastAnswerText = '',
     baselineLastUserText = '',
@@ -951,22 +1171,25 @@ async function waitForStandardReply(
         baselineUserCount,
         modelCount: extracted.count,
         baselineCount,
-        partialLen: extracted.answerText.length,
-        isThinkingSpinner: extracted.isThinkingSpinner,
+        partialLen: isNewResponseNode ? extracted.answerText.length : 0,
+        isThinkingSpinner: isNewResponseNode ? extracted.isThinkingSpinner : false,
         reloadAttempts,
       });
     }
 
-    // Safe silent SSE stall recovery: ONLY reload once userCount has persisted on a saved thread URL
+    // Safe silent SSE stall recovery:
+    // - If Stop button is GONE (!generating) with no new reply, reload after silentStallReloadMs (30s).
+    // - If Stop button is ACTIVE (generating), do NOT abort long Neon High thinking turns at 120s;
+    //   wait until generatingReloadMs (300s) before attempting a last-resort reload.
+    const reloadAfterMs = generating ? generatingReloadMs : silentStallReloadMs;
     if (
       reloadAttempts < 1 &&
       (userCount > baselineUserCount || userTurnAdvanced) &&
       extracted.count <= baselineCount &&
       !answerChangedFromBaseline &&
-      !extracted.thoughtsHtml &&
-      !extracted.isThinkingSpinner &&
+      (!isNewResponseNode || (!extracted.thoughtsHtml && !extracted.isThinkingSpinner)) &&
       extractThreadIdFromUrl(page.url()) &&
-      now - lastActivityAt >= 120000
+      now - lastActivityAt >= reloadAfterMs
     ) {
       reloadAttempts++;
       if (onProgress) {
@@ -981,6 +1204,40 @@ async function waitForStandardReply(
       }
       await page.reload({ waitUntil: 'domcontentloaded', timeout: 45000 }).catch(() => {});
       await page.waitForSelector('user-query, model-response', { timeout: 15000 }).catch(() => {});
+      await sleepAbortable(1200, signal);
+
+      // Post-reload check: if the submitted turn vanished server-side and nothing is generating, fail fast
+      const postGenerating = await isGenerating(page);
+      const postExtracted = await extractLatestResponseRaw(page, { preferImmersive: false });
+      const postUserCount = await page.locator('user-query').count().catch(() => 0);
+      const postLastUserText = await page
+        .locator('user-query')
+        .last()
+        .innerText()
+        .then((t) => (t || '').trim())
+        .catch(() => '');
+      const postAnswerChanged =
+        !!postExtracted.answerText &&
+        postExtracted.answerText.length > 0 &&
+        postExtracted.answerText !== baselineLastAnswerText;
+      const postUserPersisted =
+        postUserCount > baselineUserCount ||
+        (!!postLastUserText && !!baselineLastUserText && postLastUserText !== baselineLastUserText);
+
+      if (
+        !postGenerating &&
+        postExtracted.count <= baselineCount &&
+        !postAnswerChanged &&
+        !postUserPersisted
+      ) {
+        const err = new Error(
+          `Gemini Web reload completed but submitted user turn was not persisted server-side (userCount=${postUserCount}, baseline=${baselineUserCount}).`
+        );
+        err.code = 'GEMINI_TURN_NOT_PERSISTED';
+        err.retryable = true;
+        throw err;
+      }
+
       lastSnapshot = '';
       stableSince = null;
       lastActivityAt = Date.now();
@@ -1231,6 +1488,7 @@ export async function sendMessage({
   model = null,
   thinkingLevel = null,
   attach = [],
+  mediaDir = null,
   deepResearch = false,
   planOnly = false,
   confirmResearch = false,
@@ -1323,7 +1581,10 @@ export async function sendMessage({
           await activateDeepResearch(page);
         }
 
-        if (attach.length > 0) emit({ phase: 'attaching', count: attach.length });
+        if (attach.length > 0) {
+          await waitForIdleComposer(page, { waitMs: 5000, signal });
+          emit({ phase: 'attaching', count: attach.length });
+        }
         const attachedFiles = await attachFiles(page, attach);
         const baselineCount = await page.locator('model-response').count();
         const baselineUserCount = await page.locator('user-query').count().catch(() => 0);
@@ -1340,7 +1601,7 @@ export async function sendMessage({
         const freshPromptBox = (await firstVisibleLocator(page, PROMPT_SELECTORS, 6000)) || promptBox;
         throwIfAborted(signal);
         emit({ phase: 'sending', baselineCount, baselineUserCount });
-        await enterPromptAndSend(page, freshPromptBox, prompt);
+        await enterPromptAndSend(page, freshPromptBox, prompt, { signal });
 
         // Wait for URL to settle into /app/<id> or /gem/<gem>/<id> on new threads
         const settledUrlPromise = waitForThreadUrl(page, initialUrl, 20000);
@@ -1426,6 +1687,14 @@ export async function sendMessage({
           throw err;
         }
 
+        const mediaFiles = mediaDir
+          ? await captureResponseMedia(page, {
+              mediaDir,
+              threadId: saved.threadId,
+              turnCount: extracted.count,
+            })
+          : [];
+
         return {
           ok: true,
           mode,
@@ -1436,6 +1705,7 @@ export async function sendMessage({
           gem: saved.gem || null,
           model: saved.model || null,
           attachedFiles,
+          ...(mediaDir || mediaFiles.length > 0 ? { mediaFiles } : {}),
           turnCount: extracted.count,
           replyMarkdown,
           ...(includeThoughts ? { thoughtsMarkdown: thoughtsMarkdown || '' } : {}),

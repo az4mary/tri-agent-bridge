@@ -315,6 +315,7 @@ const server = http.createServer(async (req, res) => {
               thinkingLevel: body.thinkingLevel || null,
               deepResearch: Boolean(body.deepResearch),
               attachments: body.attachments || [],
+              mediaDir: body.mediaDir || null,
               name: body.name || null,
               signal: ac.signal,
               onProgress,

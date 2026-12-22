@@ -1,24 +1,26 @@
-# Tri-Agent Bridge — Pre-Compaction Checkpoint #5
+# Tri-Agent Bridge — Pre-Compaction Checkpoint #6
 
 ## Current State Snapshot
 - **Project Root (Permanent):** `E:\PROJECTS\GITHUB\az4mary\tri-agent-bridge` (Node.js `v22.23.1`, npm `10.9.8`, ESM, PowerShell 5.1)
 - **Dedicated Brave Profile (excluded from Git):** `C:\Users\murad\AppData\Local\tri-agent-bridge\brave-gemini-profile` (Google AI Pro `Nano Real Invest`)
-- **Runtime State:** Clean — `0` active background tasks/subagents, `scratch\` empty (`0` files).
-- **Pre-Compact Metrics (`2026-12-21 19:11`):**
-  - Context Window: `22% used` (`110.2K / 512K` — Instructions/tools `19.9K`, Conversation `90.4K`, Free `401.8K`)
-  - Quota: Gemini Weekly `5% left` (resets `12h 35m`), 5h `100% left`; Claude/GPT Weekly `43% left` (resets `2d 11h`), 5h `100% left`
-  - Compaction count: `4` done -> running **#5** (fresh-chat reset strongly recommended before substantial new work)
-- **Git `master`:** Clean at `254fe7f` (`origin/master`; prior `323c6c5`, `b6a0db6`, `f464442`, `26e4f22`, `c8e9297`, `a5fbafb`).
+- **Runtime State:** Clean — `0` active background tasks/subagents, `scratch\` empty (`0` files), headless Brave CDP stopped (`running: false`), `tri-agent-hubd` stopped (`running: false`).
+- **Pre-Compact Metrics (`2026-12-22 09:40`):**
+  - Context Window: `31% used` (`158.6K / 512K` — Instructions/tools `20.3K`, Conversation `138.3K`, Free `353.4K`)
+  - Quota: Gemini Weekly `99% left` (resets `6d 22h`), 5h `96% left` (resets `3h 37m`); Claude/GPT Weekly `0% left` (resets `1d 21h`), 5h `100% left`
+  - Compaction count: `5` done -> running **#6** (fresh-chat reset recommended before substantial new work)
+- **Git `master` (`tri-agent-bridge`):** Synced with `origin/master` at `94b859d` (prior `ae2d295`, `7f43533`, `ece4748`, `2d5cb52`, `22f0670`, `e274983`); `progress.md` updated locally for checkpoint #6 (uncommitted pending commit/push authorization).
+- **Git `main` (`E:\PROJECTS\GITHUB\az4mary\Agent_Skills`):** Clean & synced with `origin/main` at `1547ea1` (`[Nadia Halvorsen] Add Agent Git Commit & Push skill draft`).
 
 ## Original `/grill-me` Topology (`step_index: 17`)
 - `A1: (Recommended) Bidirectional Antigravity <-> Codex + shared Gemini Web bridge — Antigravity and Codex can each message/delegate to the other and call Gemini Web via a shared local CLI/MCP hub`
 
 ## Registered & Staged Surfaces
-1. **Codex Desktop (`C:\Users\murad\.codex\config.toml`):** `[mcp_servers.tri_agent_hub]` points to `E:\PROJECTS\GITHUB\az4mary\tri-agent-bridge\bin\mcp-shim.mjs --caller=codex`.
-2. **Staged Antigravity Plugin (in repo until approved):** `E:\PROJECTS\GITHUB\az4mary\tri-agent-bridge\plugin\tri-agent-hub\` (`mcp_config.json`, `plugin.json`, `rules\AGENTS.md`, `skills\tri-agent-hub\SKILL.md`). Old `C:\Users\murad\.gemini\config\plugins\tri-agent-hub` has been deleted.
-3. **Standalone Global Skill:** `C:\Users\murad\.gemini\config\skills\gemini-web-headless\SKILL.md` (moved out of plugin so all agents discover it directly).
-4. **Unified CLI:** `node E:\PROJECTS\GITHUB\az4mary\tri-agent-bridge\bin\tri-agent.mjs <status|daemon|lease|run|poll|cancel|threads|read|rename|broker>`
-5. **Direct Headless Gemini Web CLI:** `node E:\PROJECTS\GITHUB\az4mary\tri-agent-bridge\bin\gemini-web.mjs <login|daemon|doctor|send|read|threads|gems>`
+1. **Antigravity Desktop Global MCP (`C:\Users\murad\.gemini\config\mcp_config.json`):** `tri-agent-hub` registered pointing to `C:\Program Files\nodejs\node.exe` -> `E:\PROJECTS\GITHUB\az4mary\tri-agent-bridge\bin\mcp-shim.mjs --caller=antigravity` (reload via **Additional Options (...) > MCP Servers** or open a fresh chat to expose tools in Antigravity UI).
+2. **Codex Desktop (`C:\Users\murad\.codex\config.toml`):** `[mcp_servers.tri_agent_hub]` points to `E:\PROJECTS\GITHUB\az4mary\tri-agent-bridge\bin\mcp-shim.mjs --caller=codex`.
+3. **Staged Antigravity Plugin (in repo until approved):** `E:\PROJECTS\GITHUB\az4mary\tri-agent-bridge\plugin\tri-agent-hub\` (`mcp_config.json`, `plugin.json`, `rules\AGENTS.md`, `skills\tri-agent-hub\SKILL.md`). Old `C:\Users\murad\.gemini\config\plugins\tri-agent-hub` has been deleted.
+4. **Standalone Global Skill:** `C:\Users\murad\.gemini\config\skills\gemini-web-headless\SKILL.md` (moved out of plugin so all agents discover it directly; zero `tri-agent-hub` mentions).
+5. **Unified CLI:** `node E:\PROJECTS\GITHUB\az4mary\tri-agent-bridge\bin\tri-agent.mjs <status|daemon|lease|run|poll|cancel|threads|read|rename|broker>`
+6. **Direct Headless Gemini Web CLI:** `node E:\PROJECTS\GITHUB\az4mary\tri-agent-bridge\bin\gemini-web.mjs <login|daemon|doctor|send|read|threads|gems>`
 
 ## All 7 `tri-agent-hub` Bugs Fixed & Live-Verified (`b9e4062`)
 1. `src\hub\adapters\antigravity.mjs`: Polls parent AND discovered spawned child subagents (`transcript.jsonl` `conversationId`s) before treating `RUN_STATE_IDLE` as finished *(verified live in Hop 1)*.
@@ -67,9 +69,24 @@
   - `test/bridge.test.mjs` + `package.json`: Permanent 12-test suite via `npm test` (`12/12 passed`, `1.88s`).
 - **Live results:**
   - Owen Callahan (`7ec45b3b5897feaf`, before do-not-test rule): `attachFiles` PASS (`42.3s`, `ATTACH-V1-OK`); async `--wait 0` -> `job_poll` PASS (`14.1s`, `ASYNC-V1-OK`, same hub PID `12608`).
-  - Julian Mercer (`aae1894419da0183`): `attachFiles` uploaded `TXT attach-test` chip cleanly (`4.9s`) and `Neon High` started generating, but stalled past `90s` (reloading showed empty `"Gemini said"`). Follow-up async test (`job-10ab15da-634`) stayed at `baselineUserCount: 7 / userCount: 7` because the stalled prior turn's Stop button was still active; canceled cleanly.
-  - **Open bugs to fix in root cause:** (1) `enterPromptAndSend` needs to detect/handle an already-active Stop button before sending; (2) `[class*="file-preview"]` false-matches empty `<div class="file-preview-container">` elements present before upload; (3) investigate why `Neon High` on Julian's thread returns empty `"Gemini said"` / canned errors server-side.
-- **Daemon state:** Headless Brave CDP stopped (`daemon stop` -> `running: false`).
+  - Julian Mercer (`aae1894419da0183`, initial run before user resent errored turn): `attachFiles` uploaded `TXT attach-test` chip cleanly (`4.9s`) and `Neon High` started generating, but timed out at manual `90s` limit; follow-up async test (`job-10ab15da-634`) stayed at `baselineUserCount: 7 / userCount: 7` because the prior turn's Stop button was still active; canceled cleanly.
+  - Julian Mercer (`aae1894419da0183`, rerun after user resent errored turn, `2026-12-22 09:56–10:00`): **BOTH LIVE TESTS PASSED on `Neon High`** (Brave CDP `PID 2516`, port `9333`; `tri-agent-hubd` `PID 6196` unchanged across all separate PowerShell calls):
+    - **Test 1 (`attachFiles`):** PASS in `44.8s` (`45.61s` wall) — attached `Independent-Audit-Patch-v1.md`, Julian summarized all 4 sections in 2 bullets and returned `ATTACH-V1-OK` (`turnCount: 7`).
+    - **Test 2 (async `--wait 0` -> `job_poll`):** PASS — `run --wait 0` returned `job-cdfad8d6-2b4` in `0.17s`; hub tracked live progress across 4 separate PowerShell calls with `PID 6196` unchanged; completed in `110.1s` (`createdAt 15:58:13Z` -> `updatedAt 16:00:03Z`) with `nativeId: "aae1894419da0183"` and `ASYNC-V1-OK`.
+    - **Live DOM observation:** During Julian's ~95s `Neon High` thinking phase, Gemini Web kept `modelCount === baselineCount` (`7`) and `hasStopBtn: true` until the final `<model-response>` (#8) mounted; as a result, `progress.partialLen` reported the prior turn's length (`835`) and `isThinkingSpinner: false` until turn #8 appeared. Also confirms why a manual `--timeout 90000` can cut off legitimate `Neon High` turns (~95–110s) whereas the default `420000ms` timeout completes cleanly.
+  - **Hardening, Media Capture, MCP Install & Live MCP E2E (`Independent-Audit-Patch-v1.md` L39–66, `2026-12-22 11:34–11:46`):**
+    - **Patches applied:**
+      1. `src/gemini/driver.mjs`: Added `waitForIdleComposer` pre-send & pre-attach Stop-button guard (`code: 'GEMINI_BUSY'`, `retryable: true`) so sends never type into a locked composer.
+      2. `src/gemini/driver.mjs`: Tightened `UPLOAD_PREVIEW_SELECTOR` to `uploader-file-preview, button[aria-label*="Remove file" i]` (removed `[class*="file-preview"]` and `.file-preview`) with visibility & `baselinePreviewCount` check.
+      3. `src/gemini/driver.mjs`: Emitted `partialLen: isNewResponseNode ? extracted.answerText.length : 0` (and `isThinkingSpinner` gated on `isNewResponseNode`) in `waitForStandardReply` `onProgress`.
+      4. `src/gemini/driver.mjs` *(root-cause bug caught during live MCP run)*: Separated stall-reload thresholds (`silentStallReloadMs: 30000` when `!generating` vs. `generatingReloadMs: 300000` when `generating === true`) so active `Neon High` turns >120s are never aborted by a premature mid-generation `page.reload()`, and added post-reload vanished-turn fail-fast (`code: 'GEMINI_TURN_NOT_PERSISTED'`, `retryable: true`).
+      5. `src/gemini/driver.mjs` + `bin/gemini-web.mjs` + `src/hub/adapters/gemini.mjs` + `bin/tri-agent-hubd.mjs` + `bin/tri-agent.mjs` + `bin/mcp-shim.mjs`: Added opt-in `captureResponseMedia` (`mediaDir` / `--media-dir`) downloading generated `<img>`/`<video>` (`data:`, `blob:`, authenticated `https://`) from the latest `<model-response>` while filtering out avatars/UI chrome.
+    - **Dry test suite:** Expanded `test/bridge.test.mjs` to **`18/18 passed`** (`npm test`, isolated `TRI_AGENT_DATA_DIR` + `GEMINI_CDP_PORT=19333` so tests pass even with Brave CDP running live; includes real stdio MCP `tools/list` verification against `bin/mcp-shim.mjs`).
+    - **Install:** Registered `tri-agent-hub` globally in `C:\Users\murad\.gemini\config\mcp_config.json`.
+    - **Live MCP end-to-end test (`mcp_config.json` -> `mcp-shim.mjs --caller=antigravity` -> `tri-agent-hubd` `PID 4324` -> Brave CDP `port 9333` -> Julian Mercer `aae1894419da0183` `Neon High`):**
+      - `agent_run` (`attachments: ["README.md"]`, `waitMs: 0`) returned `job-192f4a25-c20` in **`47ms`**.
+      - `job_poll` confirmed `partialLen: 0` while thinking (`THINKING_PARTIAL_LENS: [0]`) and completed in **`35.65s`** (`nativeId: "aae1894419da0183"`, `modelCount: 9`, 2-bullet summary of `README.md`, `Status: MCP-V1-OK.`), with hub `PID 4324` unchanged.
+- **Daemon state:** Both `tri-agent-hubd` and headless Brave CDP stopped (`running: false`, `profileLockedByExternalProcess: false`).
 
 ## Open / Optional Next Steps
 1. Approve/re-install `plugin\tri-agent-hub\` when ready (or keep using standalone `gemini-web-headless` skill directly).

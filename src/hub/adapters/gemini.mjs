@@ -53,6 +53,7 @@ export class GeminiAdapter {
     thinkingLevel = null,
     deepResearch = false,
     attachments = [],
+    mediaDir = null,
     name = null,
     timeoutMs = null,
     signal = null,
@@ -67,6 +68,7 @@ export class GeminiAdapter {
         model: model || null,
         thinkingLevel: thinkingLevel || null,
         attach: Array.isArray(attachments) ? attachments : [],
+        mediaDir: mediaDir || null,
         deepResearch: Boolean(deepResearch),
         timeoutMs: effectiveTimeout,
         headless: true,
@@ -92,6 +94,7 @@ export class GeminiAdapter {
         model: res.model || model || null,
         thinkingLevel: res.thinkingLevel || thinkingLevel || null,
         replyMarkdown: res.replyMarkdown || res.reply || '',
+        ...(Array.isArray(res.mediaFiles) ? { mediaFiles: res.mediaFiles } : {}),
       };
     }, signal);
   }

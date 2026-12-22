@@ -81,6 +81,7 @@ Send Options:
   --model <name>          Switch Gemini mode (e.g., Auto, Helium, Neon, Carbon)
   --thinking-level <lvl>  Set Gemini thinking level (Low, Medium, High)
   --attach <path>         Attach a local file/image (repeatable)
+  --media-dir <dir>       Download generated images/videos from the reply into <dir>
   --deep-research         Enable Deep Research mode (auto-clicks "Start research" and polls for final report)
   --plan-only             With --deep-research, return the proposed plan without clicking "Start research"
   --confirm-research      Click "Start research" on an existing --thread with a pending plan
@@ -180,6 +181,7 @@ async function main() {
       model: flags.model || null,
       thinkingLevel: flags['thinking-level'] || null,
       attach: flags.attach || [],
+      mediaDir: flags['media-dir'] || null,
       deepResearch: !!flags['deep-research'],
       planOnly: !!flags['plan-only'],
       confirmResearch: !!flags['confirm-research'],
@@ -194,6 +196,12 @@ async function main() {
       if (r.model) console.log(`Model: ${r.model}`);
       console.log(`Duration: ${(r.durationMs / 1000).toFixed(1)}s\n`);
       console.log(r.replyMarkdown);
+      if (Array.isArray(r.mediaFiles) && r.mediaFiles.length > 0) {
+        console.log('\nSaved media:');
+        for (const m of r.mediaFiles) {
+          console.log(`- [${m.type}] ${m.path} (${m.bytes} bytes)`);
+        }
+      }
     });
     return;
   }
