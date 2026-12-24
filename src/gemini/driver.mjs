@@ -21,11 +21,13 @@ const TRANSIENT_ERROR_PATTERNS = [
   /^Something went wrong\.?(?:\s+Please try again(?: later)?\.?)?$/i,
   /^An error occurred while generating (?:a|the) response\.?$/i,
   /^I(?:'m| am) having trouble responding right now\.?(?:\s+Please try again(?: later| in a moment)?\.?)?$/i,
+  /^I(?:'m| am) sorry,?\s*(?:I(?:'m| am)\s+)?experiencing unusually high traffic(?: right now)?(?:\s+and\s+(?:am\s+)?at (?:full )?capacity)?\.?(?:\s+Please try again(?: later| in a moment)?\.?)?$/i,
+  /^(?:I(?:'m| am) sorry,?\s*)?(?:I(?:'m| am)|Gemini is)\s+(?:currently\s+)?at (?:full )?capacity\.?(?:\s+Please try again(?: later| in a moment)?\.?)?$/i,
 ];
 
 export function detectTransientGeminiError(text) {
   const trimmed = String(text || '').trim();
-  if (!trimmed || trimmed.length > 220) return null;
+  if (!trimmed || trimmed.length > 260) return null;
   for (const re of TRANSIENT_ERROR_PATTERNS) {
     if (re.test(trimmed)) return trimmed;
   }
@@ -841,8 +843,8 @@ export async function isGenerating(page) {
   return false;
 }
 
-async function extractLatestResponseRaw(page, { preferImmersive = false } = {}) {
-  return page.evaluate(({ preferImmersive }) => {
+async function extractLatestResponseRaw(page, { preferImmersive = false, ignoreImmersiveText = '' } = {}) {
+  return page.evaluate(({ preferImmersive, ignoreImmersiveText }) => {
     const cleanCloneHtml = (rootEl) => {
       if (!rootEl) return '';
       const clone = rootEl.cloneNode(true);
@@ -878,7 +880,8 @@ async function extractLatestResponseRaw(page, { preferImmersive = false } = {}) 
         document.querySelector('deep-research-immersive-panel') ||
         document.querySelector('immersive-panel');
 
-      if (immersive && stripGeminiStub(immersive.innerText).length > 80) {
+      const immersiveText = immersive ? stripGeminiStub(immersive.innerText) : '';
+      if (immersive && immersiveText.length > 80 && (!ignoreImmersiveText || immersiveText !== ignoreImmersiveText)) {
         const hasExportOrCopy = !!document.querySelector(
           'immersive-panel button[aria-label*="Copy" i], deep-research-immersive-panel button[aria-label*="Copy" i], [class*="immersive"] button[aria-label*="Share" i], [class*="immersive"] button[aria-label*="Export" i]'
         );
@@ -886,10 +889,11 @@ async function extractLatestResponseRaw(page, { preferImmersive = false } = {}) 
           source: 'immersive-panel',
           count: document.querySelectorAll('model-response').length,
           answerHtml: cleanCloneHtml(immersive),
-          answerText: stripGeminiStub(immersive.innerText),
+          answerText: immersiveText,
           thoughtsHtml: '',
           hasActionBar: hasExportOrCopy,
           isThinkingSpinner: false,
+          hasPlanWidget: false,
         };
       }
     }
@@ -904,6 +908,7 @@ async function extractLatestResponseRaw(page, { preferImmersive = false } = {}) 
         thoughtsHtml: '',
         hasActionBar: false,
         isThinkingSpinner: false,
+        hasPlanWidget: false,
       };
     }
 
@@ -952,8 +957,9 @@ async function extractLatestResponseRaw(page, { preferImmersive = false } = {}) 
       thoughtsHtml: thoughtsEl ? thoughtsEl.innerHTML || '' : '',
       hasActionBar,
       isThinkingSpinner,
+      hasPlanWidget: !!planWidget,
     };
-  }, { preferImmersive });
+  }, { preferImmersive, ignoreImmersiveText });
 }
 
 export async function captureResponseMedia(page, { mediaDir = null, threadId = 'gemini', turnCount = 0 } = {}) {
@@ -1275,87 +1281,610 @@ export async function waitForStandardReply(
   throw err;
 }
 
-async function waitForStartResearchButton(page, timeoutMs = 120000) {
-  return firstVisibleLocator(
-    page,
-    [
-      (p) => p.getByRole('button', { name: /Start research/i }).first(),
-      'button:has-text("Start research")',
-      'button[data-test-id*="confirm" i]',
-    ],
-    timeoutMs
-  );
+const START_RESEARCH_SELECTORS = [
+  'button:has-text("Start research")',
+  'button[data-test-id*="confirm" i]',
+];
+
+async function isStartResearchButtonActionable(item) {
+  if (!(await item.isVisible().catch(() => false))) return false;
+  if (typeof item.isDisabled === 'function') {
+    if (await item.isDisabled().catch(() => false)) return false;
+  }
+  if (typeof item.getAttribute === 'function') {
+    const ariaDisabled = await item.getAttribute('aria-disabled').catch(() => null);
+    if (ariaDisabled === 'true') return false;
+  }
+  return true;
 }
 
-async function waitForDeepResearchReport(
+export async function countVisibleStartResearchButtons(page) {
+  let total = 0;
+  for (const sel of START_RESEARCH_SELECTORS) {
+    try {
+      const loc = page.locator(sel);
+      const count = await loc.count();
+      for (let i = 0; i < count; i++) {
+        const item = typeof loc.nth === 'function' ? loc.nth(i) : loc.last();
+        if (await isStartResearchButtonActionable(item)) total++;
+      }
+      if (total > 0) return total;
+    } catch {
+      // continue
+    }
+  }
+  return 0;
+}
+
+export async function findVisibleStartResearchButton(
+  page,
+  { isNewResponseNode = false, baselineStartBtnCount = 0, allowExisting = false } = {}
+) {
+  // Prefer an actionable button scoped to the newest <model-response> container when it belongs to the new turn
+  if (isNewResponseNode || allowExisting) {
+    try {
+      const responses = page.locator('model-response');
+      const respCount = await responses.count();
+      if (respCount > 0 && typeof responses.last === 'function') {
+        const lastResp = responses.last();
+        if (typeof lastResp?.locator === 'function') {
+          for (const sel of START_RESEARCH_SELECTORS) {
+            const scoped = lastResp.locator(sel).last();
+            if ((await scoped.count()) > 0 && (await isStartResearchButtonActionable(scoped))) {
+              return scoped;
+            }
+          }
+        }
+      }
+    } catch {
+      // fall through to global check
+    }
+  }
+
+  // Fallback for confirmation widgets rendered outside <model-response> (only if newly appeared or allowExisting)
+  for (const sel of START_RESEARCH_SELECTORS) {
+    try {
+      const loc = page.locator(sel);
+      const count = await loc.count();
+      if (count === 0) continue;
+      let actionableCount = 0;
+      let lastActionable = null;
+      for (let i = 0; i < count; i++) {
+        const item = typeof loc.nth === 'function' ? loc.nth(i) : loc.last();
+        if (await isStartResearchButtonActionable(item)) {
+          actionableCount++;
+          lastActionable = item;
+        }
+      }
+      if (lastActionable && (allowExisting || actionableCount > baselineStartBtnCount)) {
+        return lastActionable;
+      }
+    } catch {
+      // continue
+    }
+  }
+
+  if (allowExisting && typeof page.getByRole === 'function') {
+    try {
+      const roleBtn = page.getByRole('button', { name: /Start research/i }).last();
+      if ((await roleBtn.count()) > 0 && (await isStartResearchButtonActionable(roleBtn))) {
+        return roleBtn;
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  return null;
+}
+
+async function waitForStartResearchButton(page, timeoutMs = 15000, { signal = null } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    throwIfAborted(signal);
+    const btn = await findVisibleStartResearchButton(page, { allowExisting: true });
+    if (btn) return btn;
+    await sleepAbortable(Math.min(250, Math.max(20, deadline - Date.now())), signal);
+  }
+  return null;
+}
+
+export async function isDeepResearchInProgress(page) {
+  return page
+    .evaluate(() => {
+      const isVis = (el) => {
+        if (!el) return false;
+        const r = el.getBoundingClientRect ? el.getBoundingClientRect() : { width: 1, height: 1 };
+        if (r.width === 0 || r.height === 0) return false;
+        const cs = typeof getComputedStyle === 'function' ? getComputedStyle(el) : null;
+        return !cs || (cs.display !== 'none' && cs.visibility !== 'hidden' && cs.opacity !== '0');
+      };
+
+      const progressEls = Array.from(
+        document.querySelectorAll(
+          'deep-research-immersive-panel [role="progressbar"], immersive-panel [role="progressbar"], deep-research-immersive-panel mat-progress-bar, immersive-panel mat-progress-bar, deep-research-immersive-panel mat-progress-spinner, immersive-panel mat-progress-spinner'
+        )
+      );
+      if (progressEls.some(isVis)) return true;
+
+      // Scope status phrases strictly to progress/status headers — NEVER document.body.innerText or rendered report markdown
+      const statusSelectors = [
+        'deep-research-immersive-panel header',
+        'immersive-panel header',
+        'deep-research-thinking-status',
+        '[data-test-id*="research-progress" i]',
+        '[class*="research-status"]',
+        '[class*="progress-header"]',
+        '[class*="deep-research-header"]',
+        '[class*="research-progress"]',
+        '[class*="thinking-progress"]',
+        'deep-research-entry-chip',
+      ];
+      const statusRe =
+        /\b(generating research plan|researching websites|analyzing results|creating report|searching the web|reading sources)\b/i;
+      const reportBodySelector =
+        'message-content .markdown, .model-response-text .markdown, deep-research-immersive-panel .markdown, immersive-panel .markdown';
+
+      for (const sel of statusSelectors) {
+        for (const el of Array.from(document.querySelectorAll(sel))) {
+          if (!isVis(el)) continue;
+          if (typeof el.closest === 'function' && el.closest(reportBodySelector)) continue;
+          if (statusRe.test(el.innerText || '')) return true;
+        }
+      }
+      return false;
+    })
+    .catch(() => false);
+}
+
+async function peekThreadTerminalState(
+  page,
+  {
+    baselineCount = 0,
+    baselineLastAnswerText = '',
+    baselineImmersiveText = '',
+    baselineStartBtnCount = 0,
+    planText = '',
+    signal = null,
+  } = {}
+) {
+  const context = typeof page.context === 'function' ? page.context() : null;
+  const url = typeof page.url === 'function' ? page.url() : '';
+  if (!context || typeof context.newPage !== 'function' || !extractThreadIdFromUrl(url)) {
+    return { terminal: false, reason: 'unavailable' };
+  }
+  throwIfAborted(signal);
+  let peekPage = null;
+  try {
+    peekPage = await context.newPage();
+    if (typeof peekPage.setDefaultTimeout === 'function') {
+      peekPage.setDefaultTimeout(20000);
+    }
+    await peekPage.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
+    throwIfAborted(signal);
+    if (typeof peekPage.waitForSelector === 'function') {
+      await peekPage.waitForSelector('user-query, model-response', { timeout: 12000 }).catch(() => {});
+    }
+    await sleepAbortable(800, signal);
+
+    const [peekGenerating, peekInProgress, peekExtracted] = await Promise.all([
+      isGenerating(peekPage),
+      isDeepResearchInProgress(peekPage),
+      extractLatestResponseRaw(peekPage, {
+        preferImmersive: true,
+        ignoreImmersiveText: baselineImmersiveText,
+      }),
+    ]);
+
+    const peekAnswerChanged =
+      Boolean(peekExtracted.answerText) &&
+      peekExtracted.answerText !== baselineLastAnswerText &&
+      (!planText || peekExtracted.answerText !== planText);
+    const peekIsNew =
+      (peekExtracted.source === 'immersive-panel' &&
+        Boolean(peekExtracted.answerText) &&
+        peekExtracted.answerText !== baselineImmersiveText) ||
+      peekExtracted.count > baselineCount ||
+      peekAnswerChanged;
+
+    if (peekIsNew && detectTransientGeminiError(peekExtracted.answerText)) {
+      return { terminal: true, reason: 'transient-error', preview: peekExtracted.answerText.slice(0, 160) };
+    }
+
+    if (!planText) {
+      const peekStartBtn = await findVisibleStartResearchButton(peekPage, {
+        isNewResponseNode: peekIsNew,
+        baselineStartBtnCount,
+      });
+      if (peekStartBtn) {
+        return { terminal: true, reason: 'start-research-ready' };
+      }
+    }
+
+    if (
+      !peekGenerating &&
+      !peekInProgress &&
+      peekIsNew &&
+      peekExtracted.answerText.length > 0 &&
+      (peekExtracted.source === 'immersive-panel' || peekExtracted.hasActionBar)
+    ) {
+      return { terminal: true, reason: 'completed-reply', len: peekExtracted.answerText.length };
+    }
+
+    return { terminal: false, reason: peekGenerating ? 'still-generating' : 'not-terminal' };
+  } catch (err) {
+    if (err?.code === 'CANCELLED') throw err;
+    return { terminal: false, reason: `peek-error:${err.message}` };
+  } finally {
+    if (peekPage) {
+      await peekPage.close().catch(() => {});
+    }
+  }
+}
+
+export async function waitForDeepResearchReport(
   page,
   baselineCount,
-  { timeoutMs = 25 * 60 * 1000, signal = null, onProgress = null } = {}
+  {
+    timeoutMs = 25 * 60 * 1000,
+    stabilityMs = 4500,
+    clarificationStabilityMs = 5000,
+    silentStallReloadMs = 45000,
+    frozenProbeMs = 120000,
+    frozenProbeIntervalMs = 60000,
+    generatingReloadMs = 300000,
+    postStartGraceMs = 15000,
+    pollIntervalMs = 1500,
+    baselineUserCount = 0,
+    baselineLastAnswerText = '',
+    baselineLastUserText = '',
+    baselineImmersiveText = '',
+    baselineStartBtnCount = 0,
+    autoConfirm = true,
+    planOnly = false,
+    alreadyConfirmed = false,
+    signal = null,
+    onProgress = null,
+  } = {}
 ) {
-  const deadline = Date.now() + timeoutMs;
+  const startedAt = Date.now();
+  const deadline = startedAt + timeoutMs;
+  let startClicked = Boolean(alreadyConfirmed);
+  let startClickedAt = alreadyConfirmed ? startedAt : 0;
+  let planText = '';
   let lastSnapshot = '';
+  let lastActivitySig = '';
+  let lastActivityAt = startedAt;
   let lastProgressEmitAt = 0;
   let stableSince = null;
-  let sawActivity = false;
+  let sawActivity = Boolean(alreadyConfirmed);
+  let sawGenerating = false;
+  let reloadAttempts = 0;
+  let lastPeekAt = 0;
 
   while (Date.now() < deadline) {
     throwIfAborted(signal);
     const generating = await isGenerating(page);
-    const inProgressIndicator = await page
-      .evaluate(() => {
-        const text = (document.body?.innerText || '').toLowerCase();
-        const hasProgressText =
-          /\b(researching websites|analyzing results|creating report|searching the web|reading sources)\b/.test(
-            text
-          );
-        const hasProgressBar = !!document.querySelector(
-          'deep-research-immersive-panel [role="progressbar"], immersive-panel [role="progressbar"], deep-research-immersive-panel mat-progress-bar'
-        );
-        return hasProgressText || hasProgressBar;
-      })
-      .catch(() => false);
+    if (generating) sawGenerating = true;
+    const inProgressIndicator = await isDeepResearchInProgress(page);
+    const extracted = await extractLatestResponseRaw(page, {
+      preferImmersive: true,
+      ignoreImmersiveText: baselineImmersiveText,
+    });
+    const userCount = await page.locator('user-query').count().catch(() => 0);
+    const lastUserText = await page
+      .locator('user-query')
+      .last()
+      .innerText()
+      .then((t) => (t || '').trim())
+      .catch(() => '');
 
-    const extracted = await extractLatestResponseRaw(page, { preferImmersive: true });
-    if (generating || inProgressIndicator || extracted.source === 'immersive-panel') {
+    const answerChangedFromBaseline =
+      Boolean(extracted.answerText) && extracted.answerText !== baselineLastAnswerText;
+    const immersiveIsNew =
+      extracted.source === 'immersive-panel' &&
+      Boolean(extracted.answerText) &&
+      extracted.answerText !== baselineImmersiveText;
+    const isNewResponseNode = immersiveIsNew || extracted.count > baselineCount || answerChangedFromBaseline;
+    const userTurnAdvanced =
+      userCount > baselineUserCount ||
+      (Boolean(lastUserText) && Boolean(baselineLastUserText) && lastUserText !== baselineLastUserText);
+    const contentBeyondPlan = !planText || (Boolean(extracted.answerText) && extracted.answerText !== planText);
+    const hasNewResearchOutput = startClicked ? immersiveIsNew || (isNewResponseNode && contentBeyondPlan) : isNewResponseNode;
+
+    // Check for "Start research" confirmation button (catches both fast and late >120s cards)
+    const startBtn = !startClicked
+      ? await findVisibleStartResearchButton(page, {
+          isNewResponseNode,
+          baselineStartBtnCount,
+        })
+      : null;
+    const hasStartBtn = Boolean(startBtn);
+
+    if (hasStartBtn) {
+      sawActivity = true;
+      if (!planOnly && autoConfirm) {
+        planText = extracted.answerText || '';
+        await startBtn.click();
+        startClicked = true;
+        startClickedAt = Date.now();
+        lastActivityAt = startClickedAt;
+        stableSince = null;
+        lastSnapshot = '';
+        lastPeekAt = 0;
+        if (onProgress) {
+          onProgress({
+            phase: 'deep-research-confirmed',
+            hasStopBtn: true,
+            inProgressIndicator,
+            startClicked: true,
+            userCount,
+            baselineUserCount,
+            modelCount: extracted.count,
+            baselineCount,
+            partialLen: 0,
+            reloadAttempts,
+          });
+        }
+        await sleepAbortable(Math.min(1000, pollIntervalMs), signal);
+        continue;
+      }
+    }
+
+    if (generating || inProgressIndicator || immersiveIsNew || isNewResponseNode || userTurnAdvanced) {
       sawActivity = true;
     }
 
-    if (onProgress && Date.now() - lastProgressEmitAt >= 4000) {
-      lastProgressEmitAt = Date.now();
+    const now = Date.now();
+    // Only reset stall clock on real forward progress — NOT on empty-output DOM virtualization count drops
+    const effectiveHtmlLen = hasNewResearchOutput ? extracted.answerHtml.length : 0;
+    const effectiveSource = hasNewResearchOutput ? extracted.source : 'baseline';
+    const activitySig = `${effectiveSource}:${effectiveHtmlLen}:${extracted.thoughtsHtml.length}:${inProgressIndicator ? 1 : 0}:${startClicked ? 1 : 0}`;
+    if (activitySig !== lastActivitySig || inProgressIndicator) {
+      lastActivityAt = now;
+      lastActivitySig = activitySig;
+    }
+
+    if (onProgress && now - lastProgressEmitAt >= 4000) {
+      lastProgressEmitAt = now;
       onProgress({
-        phase: 'waiting-deep-research',
+        phase: startClicked ? 'waiting-deep-research' : 'waiting-deep-research-plan',
         hasStopBtn: generating,
+        inProgressIndicator,
+        startClicked,
+        userCount,
+        baselineUserCount,
         modelCount: extracted.count,
         baselineCount,
-        partialLen: extracted.answerText.length,
-        inProgressIndicator,
+        partialLen: hasNewResearchOutput ? extracted.answerText.length : 0,
+        reloadAttempts,
       });
     }
 
-    const readyCandidate =
+    // Check transient Gemini errors FIRST — before any >300-char report length gate.
+    // Also handles back-to-back identical error strings on 10-turn virtualized threads once sawGenerating clears.
+    const sameRepeatedErrorOnVirtualizedThread =
+      sawGenerating && !generating && userTurnAdvanced && now - startedAt >= 2000;
+    if (
+      (hasNewResearchOutput || sameRepeatedErrorOnVirtualizedThread) &&
       !generating &&
       !inProgressIndicator &&
-      ((extracted.source === 'immersive-panel' && extracted.answerText.length > 200) ||
-        (extracted.count > baselineCount && extracted.answerText.length > 300 && extracted.hasActionBar));
+      detectTransientGeminiError(extracted.answerText)
+    ) {
+      return { ...extracted, deepResearchOutcome: 'transient-error' };
+    }
+
+    // Stall recovery A: silent stall (!generating && !inProgressIndicator) with user turn advanced and no new response
+    if (
+      reloadAttempts < 1 &&
+      !alreadyConfirmed &&
+      !generating &&
+      !inProgressIndicator &&
+      userTurnAdvanced &&
+      !isNewResponseNode &&
+      !hasStartBtn &&
+      extractThreadIdFromUrl(page.url()) &&
+      now - lastActivityAt >= silentStallReloadMs
+    ) {
+      reloadAttempts++;
+      if (onProgress) {
+        onProgress({
+          phase: 'reloading-stalled',
+          hasStopBtn: false,
+          inProgressIndicator: false,
+          startClicked,
+          userCount,
+          modelCount: extracted.count,
+          partialLen: 0,
+          reloadAttempts,
+        });
+      }
+      throwIfAborted(signal);
+      await page.reload({ waitUntil: 'domcontentloaded', timeout: 45000 }).catch(() => {});
+      await page.waitForSelector('user-query, model-response', { timeout: 15000 }).catch(() => {});
+      await sleepAbortable(1200, signal);
+      throwIfAborted(signal);
+
+      const [postGenerating, postInProgress, postExtracted] = await Promise.all([
+        isGenerating(page),
+        isDeepResearchInProgress(page),
+        extractLatestResponseRaw(page, { preferImmersive: true, ignoreImmersiveText: baselineImmersiveText }),
+      ]);
+      const postUserCount = await page.locator('user-query').count().catch(() => 0);
+      const postLastUserText = await page
+        .locator('user-query')
+        .last()
+        .innerText()
+        .then((t) => (t || '').trim())
+        .catch(() => '');
+      const postAnswerChanged =
+        Boolean(postExtracted.answerText) && postExtracted.answerText !== baselineLastAnswerText;
+      const postImmersiveIsNew =
+        postExtracted.source === 'immersive-panel' &&
+        Boolean(postExtracted.answerText) &&
+        postExtracted.answerText !== baselineImmersiveText;
+      const postUserPersisted =
+        postUserCount > baselineUserCount ||
+        (Boolean(postLastUserText) && Boolean(baselineLastUserText) && postLastUserText !== baselineLastUserText);
+
+      if (
+        !postGenerating &&
+        !postInProgress &&
+        !postImmersiveIsNew &&
+        postExtracted.count <= baselineCount &&
+        !postAnswerChanged &&
+        !postUserPersisted
+      ) {
+        const err = new Error(
+          `Gemini Web reload completed during Deep Research but submitted user turn was not persisted server-side (userCount=${postUserCount}, baseline=${baselineUserCount}).`
+        );
+        err.code = 'GEMINI_TURN_NOT_PERSISTED';
+        err.retryable = true;
+        throw err;
+      }
+
+      lastSnapshot = '';
+      stableSince = null;
+      lastActivityAt = Date.now();
+      continue;
+    }
+
+    // Stall recovery B: frozen SPA tab (Stop button stuck active, zero progress/output/thoughts/Start button)
+    const isDarkActiveStall =
+      reloadAttempts < 1 &&
+      generating &&
+      !inProgressIndicator &&
+      !hasNewResearchOutput &&
+      !extracted.thoughtsHtml &&
+      !hasStartBtn &&
+      Boolean(extractThreadIdFromUrl(page.url()));
+
+    if (isDarkActiveStall) {
+      let shouldReloadFrozen = false;
+      let peekReason = 'dark-timeout';
+
+      if (now - lastActivityAt >= frozenProbeMs && now - lastPeekAt >= frozenProbeIntervalMs) {
+        lastPeekAt = now;
+        if (onProgress) {
+          onProgress({
+            phase: 'probing-stalled-tab',
+            hasStopBtn: true,
+            inProgressIndicator: false,
+            startClicked,
+            modelCount: extracted.count,
+            baselineCount,
+            partialLen: 0,
+            reloadAttempts,
+          });
+        }
+        const peek = await peekThreadTerminalState(page, {
+          baselineCount,
+          baselineLastAnswerText,
+          baselineImmersiveText,
+          baselineStartBtnCount,
+          planText,
+          signal,
+        });
+        if (peek.terminal) {
+          shouldReloadFrozen = true;
+          peekReason = peek.reason;
+        }
+      }
+
+      if (!shouldReloadFrozen && now - lastActivityAt >= generatingReloadMs) {
+        shouldReloadFrozen = true;
+      }
+
+      if (shouldReloadFrozen) {
+        reloadAttempts++;
+        if (onProgress) {
+          onProgress({
+            phase: 'reloading-frozen-tab',
+            peekReason,
+            hasStopBtn: true,
+            inProgressIndicator: false,
+            startClicked,
+            modelCount: extracted.count,
+            baselineCount,
+            partialLen: 0,
+            reloadAttempts,
+          });
+        }
+        throwIfAborted(signal);
+        await page.reload({ waitUntil: 'domcontentloaded', timeout: 45000 }).catch(() => {});
+        await page.waitForSelector('user-query, model-response', { timeout: 15000 }).catch(() => {});
+        await sleepAbortable(1200, signal);
+        throwIfAborted(signal);
+        lastSnapshot = '';
+        stableSince = null;
+        lastActivityAt = Date.now();
+        continue;
+      }
+    }
+
+    const planReadyCandidate =
+      planOnly &&
+      !generating &&
+      !inProgressIndicator &&
+      isNewResponseNode &&
+      extracted.answerText.length > 0 &&
+      (hasStartBtn || extracted.hasPlanWidget || extracted.hasActionBar);
+
+    const postStartGraceSatisfied =
+      !startClicked || immersiveIsNew || now - startClickedAt >= postStartGraceMs;
+
+    const reportReadyCandidate =
+      !planOnly &&
+      !generating &&
+      !inProgressIndicator &&
+      !hasStartBtn &&
+      contentBeyondPlan &&
+      postStartGraceSatisfied &&
+      ((immersiveIsNew && extracted.answerText.length > 200) ||
+        (isNewResponseNode && extracted.answerText.length > 300 && extracted.hasActionBar && !extracted.hasPlanWidget));
+
+    const clarificationCandidate =
+      !planOnly &&
+      !startClicked &&
+      !generating &&
+      !inProgressIndicator &&
+      !hasStartBtn &&
+      !extracted.hasPlanWidget &&
+      !immersiveIsNew &&
+      isNewResponseNode &&
+      extracted.hasActionBar &&
+      extracted.answerText.length > 0;
+
+    const readyCandidate = planReadyCandidate || reportReadyCandidate || clarificationCandidate;
+    const requiredStabilityMs = planReadyCandidate
+      ? Math.min(stabilityMs, 2500)
+      : reportReadyCandidate
+        ? stabilityMs
+        : clarificationStabilityMs;
 
     const snapshot = `${extracted.source}:${extracted.count}:${extracted.answerHtml.length}:${extracted.answerText.slice(-160)}`;
 
     if (sawActivity && readyCandidate) {
       if (snapshot === lastSnapshot) {
-        if (!stableSince) stableSince = Date.now();
-        if (Date.now() - stableSince >= 4500) {
-          return extracted;
+        if (!stableSince) stableSince = now;
+        if (now - stableSince >= requiredStabilityMs) {
+          const outcome = planReadyCandidate
+            ? 'plan'
+            : reportReadyCandidate
+              ? 'report'
+              : 'clarification';
+          return { ...extracted, deepResearchOutcome: outcome };
         }
       } else {
         lastSnapshot = snapshot;
-        stableSince = Date.now();
+        stableSince = now;
       }
     } else {
       lastSnapshot = snapshot;
       stableSince = null;
     }
 
-    await sleepAbortable(1500, signal);
+    await sleepAbortable(pollIntervalMs, signal);
   }
 
   const screenshot = await saveDebugScreenshot(page, 'timeout-deep-research');
@@ -1534,13 +2063,29 @@ export async function sendMessage({
 
         if (confirmResearch) {
           const baselineCount = await page.locator('model-response').count();
-          const startBtn = await waitForStartResearchButton(page, 15000);
+          const baselineUserCount = await page.locator('user-query').count().catch(() => 0);
+          const baselineRaw = await extractLatestResponseRaw(page, { preferImmersive: false });
+          const baselineImmersiveRaw = await extractLatestResponseRaw(page, { preferImmersive: true });
+          const baselineImmersiveText =
+            baselineImmersiveRaw.source === 'immersive-panel' ? baselineImmersiveRaw.answerText || '' : '';
+          const baselineLastUserText = await page
+            .locator('user-query')
+            .last()
+            .innerText()
+            .then((t) => (t || '').trim())
+            .catch(() => '');
+          const startBtn = await waitForStartResearchButton(page, 15000, { signal });
           if (!startBtn) {
             throw new Error('No visible "Start research" button found on this Gemini thread.');
           }
           await startBtn.click();
           const report = await waitForDeepResearchReport(page, baselineCount, {
             timeoutMs: effectiveTimeout,
+            baselineUserCount,
+            baselineLastAnswerText: baselineRaw.answerText || '',
+            baselineLastUserText,
+            baselineImmersiveText,
+            alreadyConfirmed: true,
             signal,
             onProgress,
           });
@@ -1557,6 +2102,21 @@ export async function sendMessage({
             gem: existingMeta?.gem || extractGemIdFromUrl(finalUrl),
             lastTurnCount: report.count,
           });
+          const transientError = detectTransientGeminiError(replyMarkdown);
+          if (transientError) {
+            const err = new Error(
+              `Gemini Web returned a transient error during Deep Research: "${transientError}"`
+            );
+            err.code = 'GEMINI_TRANSIENT_ERROR';
+            err.retryable = true;
+            err.details = {
+              threadId: saved.threadId,
+              url: saved.url,
+              model: saved.model || null,
+              replyMarkdown,
+            };
+            throw err;
+          }
           emit({ phase: 'done', modelCount: report.count });
           return {
             ok: true,
@@ -1590,6 +2150,12 @@ export async function sendMessage({
         const baselineUserCount = await page.locator('user-query').count().catch(() => 0);
         const baselineRaw = await extractLatestResponseRaw(page, { preferImmersive: false });
         const baselineLastAnswerText = baselineRaw.answerText || '';
+        const baselineImmersiveRaw = deepResearch
+          ? await extractLatestResponseRaw(page, { preferImmersive: true })
+          : null;
+        const baselineImmersiveText =
+          baselineImmersiveRaw?.source === 'immersive-panel' ? baselineImmersiveRaw.answerText || '' : '';
+        const baselineStartBtnCount = deepResearch ? await countVisibleStartResearchButtons(page) : 0;
         const baselineLastUserText = await page
           .locator('user-query')
           .last()
@@ -1610,31 +2176,24 @@ export async function sendMessage({
         let mode = 'standard';
 
         if (deepResearch) {
-          mode = planOnly ? 'deep-research-plan' : 'deep-research';
-          const startBtn = await waitForStartResearchButton(page, 120000);
+          extracted = await waitForDeepResearchReport(page, baselineCount, {
+            timeoutMs: effectiveTimeout,
+            baselineUserCount,
+            baselineLastAnswerText,
+            baselineLastUserText,
+            baselineImmersiveText,
+            baselineStartBtnCount,
+            autoConfirm: !planOnly,
+            planOnly,
+            signal,
+            onProgress,
+          });
           if (planOnly) {
-            extracted = await waitForStandardReply(page, baselineCount, {
-              timeoutMs: 60000,
-              baselineUserCount,
-              baselineLastAnswerText,
-              baselineLastUserText,
-              signal,
-              onProgress,
-            });
-          } else if (startBtn) {
-            await startBtn.click();
-            extracted = await waitForDeepResearchReport(page, baselineCount, {
-              timeoutMs: effectiveTimeout,
-              signal,
-              onProgress,
-            });
+            mode = 'deep-research-plan';
+          } else if (extracted.deepResearchOutcome === 'clarification') {
+            mode = 'deep-research-clarification';
           } else {
-            // Some queries jump straight into research without a confirmation card
-            extracted = await waitForDeepResearchReport(page, baselineCount, {
-              timeoutMs: effectiveTimeout,
-              signal,
-              onProgress,
-            });
+            mode = 'deep-research';
           }
         } else {
           extracted = await waitForStandardReply(page, baselineCount, {

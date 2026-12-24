@@ -191,10 +191,22 @@ test('driver.detectTransientGeminiError flags canned errors without false positi
   assert.ok(driver.detectTransientGeminiError('Something went wrong. Please try again later.'));
   assert.ok(driver.detectTransientGeminiError('An error occurred while generating a response.'));
   assert.ok(driver.detectTransientGeminiError("I'm having trouble responding right now. Please try again."));
+  assert.ok(
+    driver.detectTransientGeminiError(
+      "I'm sorry, I'm experiencing unusually high traffic right now and am at full capacity. Please try again later."
+    )
+  );
+  assert.ok(driver.detectTransientGeminiError('Gemini is currently at full capacity. Please try again later.'));
   assert.equal(driver.detectTransientGeminiError(''), null);
   assert.equal(
     driver.detectTransientGeminiError(
       'Confirmed PATCH-OK. Earlier you mentioned "I encountered an error doing what you asked." — that is now caught.'
+    ),
+    null
+  );
+  assert.equal(
+    driver.detectTransientGeminiError(
+      'Audit note: previously Gemini returned "I\'m sorry, I\'m experiencing unusually high traffic right now and am at full capacity. Please try again later." during Attempt 1.'
     ),
     null
   );
@@ -602,6 +614,440 @@ test('mcp-shim.mjs exposes all tri-agent-hub tools and hardened schemas over std
   }
 });
 
+test('driver.waitForDeepResearchReport handles 10-turn DOM virtualization, late Start research click, and planText guard', async () => {
+  const oldReply = 'prior virtualized reply';
+  const planText = 'Research plan: 1. Check Antigravity Sidecars. 2. Check agentapi send-message.';
+  const finalReport =
+    '## Upgraded 2-Way Hub Deep Research Report\n' +
+    'Analyzing results across Antigravity Sidecars, agentapi send-message, and CDP watcher constraints. '.repeat(6);
+
+  let tick = 0;
+  let startClicked = 0;
+  let evalIndex = 0;
+
+  const mockPage = {
+    url: () => 'https://gemini.google.com/app/aae1894419da0183',
+    locator(sel) {
+      const isStop = /stop/i.test(sel);
+      const isUser = sel === 'user-query';
+      const isModelResp = sel === 'model-response';
+      const isStart = /Start research|confirm/i.test(sel);
+
+      if (isModelResp) {
+        return {
+          count: async () => 10,
+          last: () => ({
+            locator: (innerSel) => ({
+              last: () => ({
+                count: async () => (/Start research/i.test(innerSel) && tick >= 2 && startClicked === 0 ? 1 : 0),
+                isVisible: async () => /Start research/i.test(innerSel) && tick >= 2 && startClicked === 0,
+                click: async () => {
+                  startClicked++;
+                },
+              }),
+            }),
+          }),
+        };
+      }
+
+      if (isStart) {
+        return {
+          count: async () => (tick >= 2 && startClicked === 0 ? 1 : 0),
+          nth: () => ({
+            isVisible: async () => tick >= 2 && startClicked === 0,
+            click: async () => {
+              startClicked++;
+            },
+          }),
+          last: () => ({
+            isVisible: async () => tick >= 2 && startClicked === 0,
+            click: async () => {
+              startClicked++;
+            },
+          }),
+        };
+      }
+
+      return {
+        first: () => ({
+          count: async () => (isStop && (tick === 1 || tick === 4) ? 1 : 0),
+          isVisible: async () => isStop && (tick === 1 || tick === 4),
+        }),
+        count: async () => (isUser ? 10 : 0),
+        last: () => ({ innerText: async () => 'new 2-way hub prompt' }),
+      };
+    },
+    async evaluate(_fn, arg) {
+      // Odd calls are isDeepResearchInProgress (arg === undefined), even calls are extractLatestResponseRaw
+      if (arg === undefined) {
+        tick++;
+        return tick === 4; // active progress bar during research phase
+      }
+      evalIndex++;
+      if (tick === 1) {
+        // Still on old reply before plan arrives (10-turn DOM virtualized: count === 10)
+        return {
+          source: 'model-response',
+          count: 10,
+          answerHtml: `<p>${oldReply}</p>`,
+          answerText: oldReply,
+          thoughtsHtml: '',
+          hasActionBar: true,
+          isThinkingSpinner: false,
+          hasPlanWidget: false,
+        };
+      }
+      if (tick === 2 || tick === 3) {
+        // Tick 2: plan arrives with Start research button -> clicked.
+        // Tick 3: immediately post-click, planText still visible with !generating -> MUST NOT return planText!
+        return {
+          source: 'model-response',
+          count: 10,
+          answerHtml: `<p>${planText}</p>`,
+          answerText: planText,
+          thoughtsHtml: '',
+          hasActionBar: true,
+          isThinkingSpinner: false,
+          hasPlanWidget: true,
+        };
+      }
+      if (tick === 4) {
+        return {
+          source: 'model-response',
+          count: 10,
+          answerHtml: `<p>${planText}</p>`,
+          answerText: planText,
+          thoughtsHtml: '',
+          hasActionBar: false,
+          isThinkingSpinner: true,
+          hasPlanWidget: false,
+        };
+      }
+      // Final report arrives in virtualized count === 10 response
+      return {
+        source: 'model-response',
+        count: 10,
+        answerHtml: `<article>${finalReport}</article>`,
+        answerText: finalReport,
+        thoughtsHtml: '',
+        hasActionBar: true,
+        isThinkingSpinner: false,
+        hasPlanWidget: false,
+      };
+    },
+  };
+
+  const res = await driver.waitForDeepResearchReport(mockPage, 10, {
+    timeoutMs: 6000,
+    stabilityMs: 60,
+    postStartGraceMs: 40,
+    pollIntervalMs: 25,
+    baselineUserCount: 10,
+    baselineLastAnswerText: oldReply,
+    baselineLastUserText: 'old prompt',
+    autoConfirm: true,
+  });
+
+  assert.equal(startClicked, 1, 'should detect and click late Start research button exactly once');
+  assert.equal(res.deepResearchOutcome, 'report');
+  assert.equal(res.count, 10, 'must succeed even when DOM virtualization keeps count === baselineCount');
+  assert.equal(res.answerText, finalReport);
+  assert.ok(evalIndex >= 5);
+});
+
+test('driver.waitForDeepResearchReport non-destructive peek skips non-terminal reload and fast-fails on terminal capacity error', async () => {
+  const oldReply = 'prior reply';
+  const capacityErr =
+    "I'm sorry, I'm experiencing unusually high traffic right now and am at full capacity. Please try again later.";
+  let peekAttempts = 0;
+  let peekClosed = 0;
+  let mainReloads = 0;
+
+  const createPeekPage = (terminal) => ({
+    setDefaultTimeout() {},
+    goto: async () => {},
+    waitForSelector: async () => {},
+    close: async () => {
+      peekClosed++;
+    },
+    locator(sel) {
+      const isModelResp = sel === 'model-response';
+      if (isModelResp) return { count: async () => 10, last: () => ({ locator: () => ({ last: () => ({ count: async () => 0, isVisible: async () => false }) }) }) };
+      return {
+        first: () => ({ count: async () => 0, isVisible: async () => false }),
+        count: async () => 0,
+        nth: () => ({ isVisible: async () => false }),
+        last: () => ({ isVisible: async () => false }),
+      };
+    },
+    evaluate: async (_fn, arg) => {
+      if (arg === undefined) return false;
+      if (!terminal) {
+        // Still generating/empty server-side -> NOT terminal
+        return {
+          source: 'model-response',
+          count: 10,
+          answerHtml: `<p>${oldReply}</p>`,
+          answerText: oldReply,
+          thoughtsHtml: '',
+          hasActionBar: true,
+          isThinkingSpinner: false,
+          hasPlanWidget: false,
+        };
+      }
+      // Persisted short capacity error (<300 chars) -> TERMINAL!
+      return {
+        source: 'model-response',
+        count: 10,
+        answerHtml: `<p>${capacityErr}</p>`,
+        answerText: capacityErr,
+        thoughtsHtml: '',
+        hasActionBar: true,
+        isThinkingSpinner: false,
+        hasPlanWidget: false,
+      };
+    },
+  });
+
+  const mainPage = {
+    url: () => 'https://gemini.google.com/app/aae1894419da0183',
+    context: () => ({
+      newPage: async () => {
+        peekAttempts++;
+        return createPeekPage(peekAttempts >= 2);
+      },
+    }),
+    reload: async () => {
+      mainReloads++;
+    },
+    waitForSelector: async () => {},
+    locator(sel) {
+      const isStop = /stop/i.test(sel);
+      const isUser = sel === 'user-query';
+      const isModelResp = sel === 'model-response';
+      if (isModelResp) return { count: async () => 10, last: () => ({ locator: () => ({ last: () => ({ count: async () => 0, isVisible: async () => false }) }) }) };
+      return {
+        first: () => ({
+          count: async () => (isStop && mainReloads === 0 ? 1 : 0),
+          isVisible: async () => isStop && mainReloads === 0,
+        }),
+        count: async () => (isUser ? 10 : 0),
+        nth: () => ({ isVisible: async () => false }),
+        last: () => ({ innerText: async () => 'new prompt', isVisible: async () => false }),
+      };
+    },
+    evaluate: async (_fn, arg) => {
+      if (arg === undefined) return false;
+      if (mainReloads === 0) {
+        // Frozen SPA tab: Stop active, old reply still shown
+        return {
+          source: 'model-response',
+          count: 10,
+          answerHtml: `<p>${oldReply}</p>`,
+          answerText: oldReply,
+          thoughtsHtml: '',
+          hasActionBar: true,
+          isThinkingSpinner: false,
+          hasPlanWidget: false,
+        };
+      }
+      // After reload, persisted short capacity error is visible
+      return {
+        source: 'model-response',
+        count: 10,
+        answerHtml: `<p>${capacityErr}</p>`,
+        answerText: capacityErr,
+        thoughtsHtml: '',
+        hasActionBar: true,
+        isThinkingSpinner: false,
+        hasPlanWidget: false,
+      };
+    },
+  };
+
+  const res = await driver.waitForDeepResearchReport(mainPage, 10, {
+    timeoutMs: 6000,
+    frozenProbeMs: 40,
+    frozenProbeIntervalMs: 40,
+    generatingReloadMs: 5000,
+    pollIntervalMs: 20,
+    baselineUserCount: 10,
+    baselineLastAnswerText: oldReply,
+    baselineLastUserText: 'old prompt',
+  });
+
+  assert.equal(peekAttempts, 2, 'first non-terminal peek must NOT reload; second terminal peek triggers reload');
+  assert.equal(peekClosed, 2, 'every peek tab must be closed cleanly in finally');
+  assert.equal(mainReloads, 1, 'main tab should reload once after terminal peek');
+  assert.equal(res.deepResearchOutcome, 'transient-error');
+  assert.equal(res.answerText, capacityErr);
+  assert.ok(driver.detectTransientGeminiError(res.answerText));
+});
+
+test('driver.waitForDeepResearchReport handles silent stall GEMINI_TURN_NOT_PERSISTED, clarifying questions, and AbortSignal', async () => {
+  // Case A: silent stall -> reload -> user turn vanished -> GEMINI_TURN_NOT_PERSISTED
+  let postReload = false;
+  let reloadCount = 0;
+  const silentPage = {
+    url: () => 'https://gemini.google.com/app/aae1894419da0183',
+    reload: async () => {
+      reloadCount++;
+      postReload = true;
+    },
+    waitForSelector: async () => {},
+    locator(sel) {
+      const isUser = sel === 'user-query';
+      const isModelResp = sel === 'model-response';
+      if (isModelResp) return { count: async () => 8, last: () => ({ locator: () => ({ last: () => ({ count: async () => 0, isVisible: async () => false }) }) }) };
+      return {
+        first: () => ({ count: async () => 0, isVisible: async () => false }),
+        count: async () => (isUser ? (postReload ? 8 : 9) : 0),
+        nth: () => ({ isVisible: async () => false }),
+        last: () => ({ innerText: async () => (postReload ? 'old prompt' : 'new prompt'), isVisible: async () => false }),
+      };
+    },
+    evaluate: async (_fn, arg) => {
+      if (arg === undefined) return false;
+      return {
+        source: 'model-response',
+        count: 8,
+        answerHtml: '<p>old reply</p>',
+        answerText: 'old reply',
+        thoughtsHtml: '',
+        hasActionBar: true,
+        isThinkingSpinner: false,
+        hasPlanWidget: false,
+      };
+    },
+  };
+
+  await assert.rejects(
+    () =>
+      driver.waitForDeepResearchReport(silentPage, 8, {
+        timeoutMs: 4000,
+        silentStallReloadMs: 40,
+        pollIntervalMs: 20,
+        baselineUserCount: 8,
+        baselineLastAnswerText: 'old reply',
+        baselineLastUserText: 'old prompt',
+      }),
+    (err) => err?.code === 'GEMINI_TURN_NOT_PERSISTED' && err?.retryable === true
+  );
+  assert.equal(reloadCount, 1);
+
+  // Case B: clarifying question (<300 chars, non-error, no plan widget, hasActionBar) returns cleanly
+  const clarifyText = 'Before I begin Deep Research, should I focus only on Windows Antigravity 2.0 or also macOS?';
+  const clarifyPage = {
+    url: () => 'https://gemini.google.com/app/aae1894419da0183',
+    locator(sel) {
+      const isUser = sel === 'user-query';
+      const isModelResp = sel === 'model-response';
+      if (isModelResp) return { count: async () => 9, last: () => ({ locator: () => ({ last: () => ({ count: async () => 0, isVisible: async () => false }) }) }) };
+      return {
+        first: () => ({ count: async () => 0, isVisible: async () => false }),
+        count: async () => (isUser ? 9 : 0),
+        nth: () => ({ isVisible: async () => false }),
+        last: () => ({ innerText: async () => 'new prompt', isVisible: async () => false }),
+      };
+    },
+    evaluate: async (_fn, arg) => {
+      if (arg === undefined) return false;
+      return {
+        source: 'model-response',
+        count: 9,
+        answerHtml: `<p>${clarifyText}</p>`,
+        answerText: clarifyText,
+        thoughtsHtml: '',
+        hasActionBar: true,
+        isThinkingSpinner: false,
+        hasPlanWidget: false,
+      };
+    },
+  };
+
+  const clarified = await driver.waitForDeepResearchReport(clarifyPage, 8, {
+    timeoutMs: 4000,
+    clarificationStabilityMs: 50,
+    pollIntervalMs: 20,
+    baselineUserCount: 8,
+    baselineLastAnswerText: 'old reply',
+    baselineLastUserText: 'old prompt',
+  });
+  assert.equal(clarified.deepResearchOutcome, 'clarification');
+  assert.equal(clarified.answerText, clarifyText);
+
+  // Case C: AbortSignal cancels immediately
+  const ac = new AbortController();
+  setTimeout(() => ac.abort(), 35);
+  await assert.rejects(
+    () =>
+      driver.waitForDeepResearchReport(silentPage, 8, {
+        timeoutMs: 10000,
+        silentStallReloadMs: 9000,
+        pollIntervalMs: 25,
+        baselineUserCount: 8,
+        baselineLastAnswerText: 'old reply',
+        baselineLastUserText: 'old prompt',
+        signal: ac.signal,
+      }),
+    (err) => err?.code === 'CANCELLED'
+  );
+});
+
+test('driver.findVisibleStartResearchButton ignores disabled/aria-disabled Start research buttons', async () => {
+  const makeBtn = ({ visible = true, disabled = false, ariaDisabled = 'false', id = 'btn' }) => ({
+    id,
+    count: async () => 1,
+    isVisible: async () => visible,
+    isDisabled: async () => disabled,
+    getAttribute: async (attr) => (attr === 'aria-disabled' ? ariaDisabled : null),
+  });
+
+  const disabledOldBtn = makeBtn({ visible: true, disabled: true, ariaDisabled: 'true', id: 'old-disabled' });
+  const ariaDisabledBtn = makeBtn({ visible: true, disabled: false, ariaDisabled: 'true', id: 'aria-disabled' });
+  const enabledNewBtn = makeBtn({ visible: true, disabled: false, ariaDisabled: 'false', id: 'new-enabled' });
+
+  const makePage = (btns, lastRespBtn) => ({
+    locator(sel) {
+      if (sel === 'model-response') {
+        return {
+          count: async () => 10,
+          last: () => ({
+            locator: (s) =>
+              s.includes('Start research')
+                ? { last: () => lastRespBtn || { count: async () => 0, isVisible: async () => false } }
+                : { last: () => ({ count: async () => 0, isVisible: async () => false }) },
+          }),
+        };
+      }
+      if (sel.includes('Start research')) {
+        return {
+          count: async () => btns.length,
+          nth: (i) => btns[i],
+          last: () => btns.at(-1),
+        };
+      }
+      return { count: async () => 0, nth: () => ({ isVisible: async () => false }), last: () => ({ count: async () => 0, isVisible: async () => false }) };
+    },
+  });
+
+  const pageOnlyDisabled = makePage([disabledOldBtn, ariaDisabledBtn], disabledOldBtn);
+  assert.equal(await driver.countVisibleStartResearchButtons(pageOnlyDisabled), 0);
+  assert.equal(
+    await driver.findVisibleStartResearchButton(pageOnlyDisabled, { isNewResponseNode: true, allowExisting: true }),
+    null,
+    'must never select a disabled or aria-disabled Start research button'
+  );
+
+  const pageWithNewEnabled = makePage([disabledOldBtn, enabledNewBtn], enabledNewBtn);
+  assert.equal(await driver.countVisibleStartResearchButtons(pageWithNewEnabled), 1);
+  const found = await driver.findVisibleStartResearchButton(pageWithNewEnabled, {
+    isNewResponseNode: true,
+    baselineStartBtnCount: 0,
+  });
+  assert.equal(found?.id, 'new-enabled');
+});
+
 test('static checks match Independent-Audit-Patch fixes', () => {
   const driverSrc = fs.readFileSync(path.join(REPO, 'src/gemini/driver.mjs'), 'utf8');
   assert.ok(driverSrc.includes('sawPreviewOrSpinner'));
@@ -618,6 +1064,18 @@ test('static checks match Independent-Audit-Patch fixes', () => {
   assert.equal(driverSrc.includes('[class*="file-preview"]'), false);
   assert.ok(driverSrc.includes('partialLen: isNewResponseNode ? extracted.answerText.length : 0'));
   assert.ok(driverSrc.includes('captureResponseMedia'));
+  // Deep Research hardening checks
+  assert.ok(driverSrc.includes('experiencing unusually high traffic'));
+  assert.ok(driverSrc.includes('isDeepResearchInProgress'));
+  assert.ok(driverSrc.includes('peekThreadTerminalState'));
+  assert.ok(driverSrc.includes('ignoreImmersiveText'));
+  assert.ok(driverSrc.includes('deepResearchOutcome: outcome'));
+  assert.ok(driverSrc.includes("'deep-research-clarification'"));
+  assert.equal(
+    driverSrc.includes("const text = (document.body?.innerText || '').toLowerCase();\n        const hasProgressText"),
+    false,
+    'isDeepResearchInProgress must not scan document.body.innerText'
+  );
 
   const shimSrc = fs.readFileSync(path.join(REPO, 'bin/mcp-shim.mjs'), 'utf8');
   assert.ok(shimSrc.includes("thinkingLevel: z.enum(['low', 'medium', 'high', 'xhigh']).optional()"));
