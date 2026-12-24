@@ -21,6 +21,7 @@ const TRANSIENT_ERROR_PATTERNS = [
   /^Something went wrong\.?(?:\s+Please try again(?: later)?\.?)?$/i,
   /^An error occurred while generating (?:a|the) response\.?$/i,
   /^I(?:'m| am) having trouble responding right now\.?(?:\s+Please try again(?: later| in a moment)?\.?)?$/i,
+  /^(?:(?:I(?:'m| am) )?sorry,?\s*)?I(?:'m| am) having a hard time fulfilling your request(?: right now)?\.?(?:\s+(?:(?:Please|Could you)\s+)?try again(?: later| in a moment)?[.?!]?)?$/i,
   /^I(?:'m| am) sorry,?\s*(?:I(?:'m| am)\s+)?experiencing unusually high traffic(?: right now)?(?:\s+and\s+(?:am\s+)?at (?:full )?capacity)?\.?(?:\s+Please try again(?: later| in a moment)?\.?)?$/i,
   /^(?:I(?:'m| am) sorry,?\s*)?(?:I(?:'m| am)|Gemini is)\s+(?:currently\s+)?at (?:full )?capacity\.?(?:\s+Please try again(?: later| in a moment)?\.?)?$/i,
 ];
@@ -224,6 +225,46 @@ async function getOrOpenPage(context, targetUrl, { isNewChat = false } = {}) {
   return { page, alreadyOnUrl: false };
 }
 
+export async function waitForExistingThreadHydration(
+  page,
+  { timeoutMs = 12000, settleMs = 250, pollMs = 150, maxSettleWindowMs = 2000 } = {}
+) {
+  // Use { state: 'attached' } because 10-turn DOM virtualization keeps older turns off-screen/hidden;
+  // default { state: 'visible' } would stall the full timeout even when turns are already hydrated.
+  const attached = await page
+    .waitForSelector('user-query, model-response', { state: 'attached', timeout: timeoutMs })
+    .then(() => true)
+    .catch(() => false);
+
+  const countNodes = async () => {
+    const userCount = await page.locator('user-query').count().catch(() => 0);
+    const modelCount = await page.locator('model-response').count().catch(() => 0);
+    return { userCount, modelCount };
+  };
+
+  if (!attached) {
+    const counts = await countNodes();
+    return { hydrated: counts.userCount + counts.modelCount > 0, ...counts };
+  }
+
+  let prev = await countNodes();
+  let stableSince = Date.now();
+  const settleDeadline = Date.now() + Math.min(maxSettleWindowMs, Math.max(settleMs, timeoutMs));
+
+  while (Date.now() < settleDeadline) {
+    await sleep(pollMs);
+    const cur = await countNodes();
+    if (cur.userCount !== prev.userCount || cur.modelCount !== prev.modelCount) {
+      prev = cur;
+      stableSince = Date.now();
+    } else if (cur.userCount + cur.modelCount > 0 && Date.now() - stableSince >= settleMs) {
+      return { hydrated: true, ...cur };
+    }
+  }
+
+  return { hydrated: prev.userCount + prev.modelCount > 0, ...prev };
+}
+
 async function navigateToGemini(context, targetUrl, { isNewChat = false } = {}) {
   const { page, alreadyOnUrl } = await getOrOpenPage(context, targetUrl, { isNewChat });
   page.setDefaultTimeout(30000);
@@ -240,6 +281,11 @@ async function navigateToGemini(context, targetUrl, { isNewChat = false } = {}) 
   }
   // Wait briefly for mode switcher / controls to hydrate
   await page.waitForSelector('button[data-test-id="bard-mode-menu-button"]', { timeout: 12000 }).catch(() => {});
+
+  // For existing threads, wait for hNvQHb turn hydration before measuring baseline counts (BUG-009)
+  if (!isNewChat && extractThreadIdFromUrl(targetUrl)) {
+    await waitForExistingThreadHydration(page);
+  }
 
   // If starting a brand-new chat, verify we are not sitting on an old conversation with existing turns
   if (isNewChat && targetUrl === GEMINI_HOME) {
@@ -2284,8 +2330,8 @@ export async function readThread({ thread, limit = 10, includeThoughts = false, 
     const conn = await connectGeminiBrowser({ headless });
     try {
       const { page } = await navigateToGemini(conn.context, target.url);
-      // Wait for at least one turn to hydrate
-      await page.waitForSelector('user-query, model-response', { timeout: 15000 }).catch(() => {});
+      // Wait for at least one turn to hydrate (attached, not visible, for 10-turn virtualized threads)
+      await page.waitForSelector('user-query, model-response', { state: 'attached', timeout: 15000 }).catch(() => {});
       await sleep(800);
 
       const rawTurns = await page.evaluate(() => {

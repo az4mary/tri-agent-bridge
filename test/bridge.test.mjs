@@ -192,6 +192,8 @@ test('driver.detectTransientGeminiError flags canned errors without false positi
   assert.ok(driver.detectTransientGeminiError('Something went wrong. Please try again later.'));
   assert.ok(driver.detectTransientGeminiError('An error occurred while generating a response.'));
   assert.ok(driver.detectTransientGeminiError("I'm having trouble responding right now. Please try again."));
+  assert.ok(driver.detectTransientGeminiError("I'm having a hard time fulfilling your request."));
+  assert.ok(driver.detectTransientGeminiError("Sorry, I'm having a hard time fulfilling your request right now. Please try again later."));
   assert.ok(
     driver.detectTransientGeminiError(
       "I'm sorry, I'm experiencing unusually high traffic right now and am at full capacity. Please try again later."
@@ -199,6 +201,12 @@ test('driver.detectTransientGeminiError flags canned errors without false positi
   );
   assert.ok(driver.detectTransientGeminiError('Gemini is currently at full capacity. Please try again later.'));
   assert.equal(driver.detectTransientGeminiError(''), null);
+  assert.equal(
+    driver.detectTransientGeminiError(
+      'Experiment D observed "I\'m having a hard time fulfilling your request" in headed Brave during Deep Research.'
+    ),
+    null
+  );
   assert.equal(
     driver.detectTransientGeminiError(
       'Confirmed PATCH-OK. Earlier you mentioned "I encountered an error doing what you asked." — that is now caught.'
@@ -1157,6 +1165,61 @@ test('browser.waitForProfileUnlock polls lockfile release and times out cleanly'
   assert.ok(timedOut.waitedMs >= 50);
 });
 
+test('driver.waitForExistingThreadHydration uses attached state and waits for hNvQHb turn counts to stabilize', async () => {
+  const waitCalls = [];
+  const snapshots = [
+    { u: 0, m: 0 },
+    { u: 4, m: 4 },
+    { u: 10, m: 10 },
+    { u: 10, m: 10 },
+    { u: 10, m: 10 },
+  ];
+  let idx = 0;
+
+  const mockPage = {
+    async waitForSelector(sel, opts) {
+      waitCalls.push({ sel, opts });
+      return {};
+    },
+    locator(sel) {
+      return {
+        async count() {
+          const snap = snapshots[Math.min(idx, snapshots.length - 1)];
+          if (sel === 'model-response') idx++;
+          return sel === 'user-query' ? snap.u : snap.m;
+        },
+      };
+    },
+  };
+
+  const hydrated = await driver.waitForExistingThreadHydration(mockPage, {
+    timeoutMs: 2000,
+    settleMs: 30,
+    pollMs: 15,
+    maxSettleWindowMs: 600,
+  });
+  assert.equal(waitCalls.length, 1);
+  assert.equal(waitCalls[0].sel, 'user-query, model-response');
+  assert.equal(waitCalls[0].opts?.state, 'attached', 'BUG-009: must wait for state: attached for virtualized threads');
+  assert.equal(hydrated.hydrated, true);
+  assert.equal(hydrated.userCount, 10);
+  assert.equal(hydrated.modelCount, 10);
+
+  // Empty/timed-out thread returns cleanly without throwing
+  const emptyPage = {
+    async waitForSelector() {
+      throw new Error('Timeout');
+    },
+    locator() {
+      return { async count() { return 0; } };
+    },
+  };
+  const empty = await driver.waitForExistingThreadHydration(emptyPage, { timeoutMs: 50, settleMs: 20, pollMs: 10 });
+  assert.equal(empty.hydrated, false);
+  assert.equal(empty.userCount, 0);
+  assert.equal(empty.modelCount, 0);
+});
+
 test('static checks match Independent-Audit-Patch fixes', () => {
   const driverSrc = fs.readFileSync(path.join(REPO, 'src/gemini/driver.mjs'), 'utf8');
   assert.ok(driverSrc.includes('sawPreviewOrSpinner'));
@@ -1175,6 +1238,9 @@ test('static checks match Independent-Audit-Patch fixes', () => {
   assert.ok(driverSrc.includes('captureResponseMedia'));
   // Deep Research hardening checks
   assert.ok(driverSrc.includes('experiencing unusually high traffic'));
+  assert.ok(driverSrc.includes('having a hard time fulfilling your request'));
+  assert.ok(driverSrc.includes('waitForExistingThreadHydration'));
+  assert.ok(driverSrc.includes("waitForSelector('user-query, model-response', { state: 'attached'"));
   assert.ok(driverSrc.includes('isDeepResearchInProgress'));
   assert.ok(driverSrc.includes('peekThreadTerminalState'));
   assert.ok(driverSrc.includes('ignoreImmersiveText'));
