@@ -107,6 +107,110 @@ function killPidTreeWindows(pid) {
   }
 }
 
+export function buildHeadlessUserAgentOverride(versionInfo) {
+  const rawUa = String(versionInfo?.['User-Agent'] || versionInfo?.userAgent || '').trim();
+  if (!rawUa || !/HeadlessChrome\//i.test(rawUa)) {
+    return null;
+  }
+
+  const userAgent = rawUa.replace(/HeadlessChrome\//gi, 'Chrome/');
+  const browserStr = String(versionInfo?.Browser || versionInfo?.browserVersion || '');
+  const versionMatch =
+    userAgent.match(/Chrome\/(\d+(?:\.\d+)*)/i) || browserStr.match(/(?:Headless)?Chrome\/(\d+(?:\.\d+)*)/i);
+  const fullVersion = versionMatch ? versionMatch[1] : '130.0.0.0';
+  const majorVersion = fullVersion.split('.')[0] || '130';
+
+  return {
+    userAgent,
+    acceptLanguage: 'en-US,en',
+    platform: 'Win32',
+    userAgentMetadata: {
+      brands: [
+        { brand: 'Chromium', version: majorVersion },
+        { brand: 'Not-A.Brand', version: '24' },
+        { brand: 'Brave', version: majorVersion },
+      ],
+      fullVersionList: [
+        { brand: 'Chromium', version: fullVersion },
+        { brand: 'Not-A.Brand', version: '24.0.0.0' },
+        { brand: 'Brave', version: fullVersion },
+      ],
+      fullVersion,
+      platform: 'Windows',
+      platformVersion: '10.0.0',
+      architecture: 'x86',
+      model: '',
+      mobile: false,
+      bitness: '64',
+      wow64: false,
+    },
+  };
+}
+
+export async function applyHeadlessClientHintsOverride(context, versionInfo) {
+  const override = buildHeadlessUserAgentOverride(versionInfo);
+  if (!override || !context) {
+    return { applied: false, override: null, cleanup() {} };
+  }
+
+  const sessions = new Set();
+  const patchPage = async (page) => {
+    if (!page || (typeof page.isClosed === 'function' && page.isClosed())) return;
+    try {
+      const cdp = await context.newCDPSession(page);
+      sessions.add(cdp);
+      if (typeof page.once === 'function') {
+        page.once('close', () => {
+          sessions.delete(cdp);
+        });
+      }
+      await cdp.send('Emulation.setUserAgentOverride', override);
+    } catch {
+      // Ignore transient target-closed races during tab churn
+    }
+  };
+
+  const onPage = (page) => {
+    void patchPage(page);
+  };
+
+  if (typeof context.on === 'function') {
+    context.on('page', onPage);
+  }
+
+  const existingPages = typeof context.pages === 'function' ? context.pages() : [];
+  await Promise.all(existingPages.map((p) => patchPage(p)));
+
+  return {
+    applied: true,
+    override,
+    cleanup() {
+      if (typeof context.off === 'function') {
+        context.off('page', onPage);
+      } else if (typeof context.removeListener === 'function') {
+        context.removeListener('page', onPage);
+      }
+      sessions.clear();
+    },
+  };
+}
+
+export async function waitForProfileUnlock({
+  timeoutMs = 2500,
+  pollMs = 100,
+  isLockedFn = isProfileLocked,
+} = {}) {
+  const startedAt = Date.now();
+  const deadline = startedAt + Math.max(0, timeoutMs);
+  while (isLockedFn()) {
+    if (Date.now() >= deadline) {
+      return { unlocked: false, waitedMs: Date.now() - startedAt };
+    }
+    await new Promise((r) => setTimeout(r, pollMs));
+  }
+  return { unlocked: true, waitedMs: Date.now() - startedAt };
+}
+
 export async function getDaemonStatus() {
   const state = readDaemonState();
   if (state && state.port) {
@@ -119,6 +223,7 @@ export async function getDaemonStatus() {
         headless: state.headless !== false,
         profileDir: state.profileDir || getBraveProfileDir(),
         browserVersion: version.Browser,
+        userAgent: version['User-Agent'] || null,
         webSocketDebuggerUrl: version.webSocketDebuggerUrl,
         startedAt: state.startedAt,
       };
@@ -134,6 +239,7 @@ export async function getDaemonStatus() {
       headless: true,
       profileDir: getBraveProfileDir(),
       browserVersion: fallbackVersion.Browser,
+      userAgent: fallbackVersion['User-Agent'] || null,
       webSocketDebuggerUrl: fallbackVersion.webSocketDebuggerUrl,
     };
   }
@@ -175,7 +281,12 @@ export async function stopDaemon() {
   }
 
   clearDaemonState();
-  return { stopped: true };
+  const unlock = await waitForProfileUnlock({ timeoutMs: 2500, pollMs: 100 });
+  return {
+    stopped: true,
+    profileUnlocked: unlock.unlocked,
+    unlockWaitMs: unlock.waitedMs,
+  };
 }
 
 export async function ensureHeadlessDaemon({ headless = true, minimized = false, foreground = false } = {}) {
@@ -213,18 +324,15 @@ export async function ensureHeadlessDaemon({ headless = true, minimized = false,
 
   if (headless && !minimized) {
     args.push('--headless=new');
-    // Avoid advertising "HeadlessChrome" in User-Agent while running genuine headless Brave
-    args.push(
-      '--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36'
-    );
   } else if (minimized) {
     args.push('--start-minimized');
   }
   args.push('about:blank');
 
+  let child = null;
   let childPid;
   if (foreground) {
-    const child = spawn(bravePath, args, {
+    child = spawn(bravePath, args, {
       detached: false,
       stdio: 'ignore',
       windowsHide: headless && !minimized,
@@ -260,6 +368,7 @@ export async function ensureHeadlessDaemon({ headless = true, minimized = false,
     bravePath,
     profileDir,
     browserVersion: version.Browser,
+    userAgent: version['User-Agent'] || null,
     startedAt: new Date().toISOString(),
   };
   writeDaemonState(state);
@@ -286,12 +395,14 @@ export async function connectGeminiBrowser({ headless = true } = {}) {
   const browser = await chromium.connectOverCDP(`http://127.0.0.1:${daemon.port}`);
   const contexts = browser.contexts();
   const context = contexts[0] || (await browser.newContext({ viewport: { width: 1366, height: 900 } }));
+  const clientHints = await applyHeadlessClientHintsOverride(context, daemon);
 
   return {
     daemon,
     browser,
     context,
     async disconnect() {
+      clientHints.cleanup();
       // Closing a connectOverCDP handle disconnects Playwright without killing the Brave daemon
       await browser.close().catch(() => {});
     },
@@ -300,10 +411,8 @@ export async function connectGeminiBrowser({ headless = true } = {}) {
 
 export async function launchInteractiveLogin({ detach = true, url = 'https://gemini.google.com/app' } = {}) {
   ensureDataDirs();
-  // Stop headless daemon first so Brave can open the same profile interactively without lock contention
+  // Stop headless daemon first (and wait for Windows lockfile release) so Brave opens cleanly
   await stopDaemon();
-  // Brief pause for Windows file lock release
-  await new Promise((r) => setTimeout(r, 400));
 
   if (isProfileLocked()) {
     return {

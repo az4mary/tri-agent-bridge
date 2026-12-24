@@ -19,6 +19,7 @@ test.after(() => {
 
 const store = await import(pathToFileURL(path.join(REPO, 'src/gemini/store.mjs')).href);
 const paths = await import(pathToFileURL(path.join(REPO, 'src/gemini/paths.mjs')).href);
+const browserMod = await import(pathToFileURL(path.join(REPO, 'src/gemini/browser.mjs')).href);
 const driver = await import(pathToFileURL(path.join(REPO, 'src/gemini/driver.mjs')).href);
 const { EnvelopeBroker } = await import(pathToFileURL(path.join(REPO, 'src/hub/broker.mjs')).href);
 const { GeminiAdapter } = await import(pathToFileURL(path.join(REPO, 'src/hub/adapters/gemini.mjs')).href);
@@ -1048,6 +1049,114 @@ test('driver.findVisibleStartResearchButton ignores disabled/aria-disabled Start
   assert.equal(found?.id, 'new-enabled');
 });
 
+test('browser.buildHeadlessUserAgentOverride and applyHeadlessClientHintsOverride handle HeadlessChrome dynamically', async () => {
+  // Normal headed / non-HeadlessChrome UA must NOT trigger an override
+  const cleanInfo = {
+    Browser: 'Chrome/146.0.7680.178',
+    'User-Agent':
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.7680.178 Safari/537.36',
+  };
+  assert.equal(browserMod.buildHeadlessUserAgentOverride(cleanInfo), null);
+
+  let cdpCallsWhenClean = 0;
+  const cleanCtx = {
+    pages: () => [],
+    on() {},
+    async newCDPSession() {
+      cdpCallsWhenClean++;
+      return { async send() {} };
+    },
+  };
+  const cleanRes = await browserMod.applyHeadlessClientHintsOverride(cleanCtx, cleanInfo);
+  assert.equal(cleanRes.applied, false);
+  assert.equal(cdpCallsWhenClean, 0);
+
+  // HeadlessChrome UA must be overridden with matching real Chrome version + Client Hints metadata
+  const headlessInfo = {
+    Browser: 'HeadlessChrome/146.0.7680.178',
+    userAgent:
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/146.0.7680.178 Safari/537.36',
+  };
+  const override = browserMod.buildHeadlessUserAgentOverride(headlessInfo);
+  assert.ok(override);
+  assert.equal(override.userAgent.includes('HeadlessChrome'), false);
+  assert.ok(override.userAgent.includes('Chrome/146.0.7680.178'));
+  assert.equal(override.userAgentMetadata.fullVersion, '146.0.7680.178');
+  assert.equal(override.userAgentMetadata.platform, 'Windows');
+  assert.ok(override.userAgentMetadata.brands.some((b) => b.brand === 'Chromium' && b.version === '146'));
+  assert.ok(
+    override.userAgentMetadata.fullVersionList.some((b) => b.brand === 'Chromium' && b.version === '146.0.7680.178')
+  );
+
+  // Verify existing pages AND dynamically opened pages receive Emulation.setUserAgentOverride
+  const listeners = new Map();
+  const sent = [];
+  const page1 = { id: 'p1', isClosed: () => false, once() {} };
+  const page2 = { id: 'p2', isClosed: () => false, once() {} };
+  const mockCtx = {
+    pages: () => [page1],
+    on(ev, fn) {
+      listeners.set(ev, fn);
+    },
+    off(ev, fn) {
+      if (listeners.get(ev) === fn) listeners.delete(ev);
+    },
+    async newCDPSession(page) {
+      return {
+        async send(method, params) {
+          sent.push({ pageId: page.id, method, params });
+        },
+      };
+    },
+  };
+
+  const applied = await browserMod.applyHeadlessClientHintsOverride(mockCtx, headlessInfo);
+  assert.equal(applied.applied, true);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].pageId, 'p1');
+  assert.equal(sent[0].method, 'Emulation.setUserAgentOverride');
+  assert.equal(sent[0].params.userAgent, override.userAgent);
+
+  // Simulate new tab opened via context.newPage() (e.g., peek tab)
+  listeners.get('page')(page2);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(sent.length, 2);
+  assert.equal(sent[1].pageId, 'p2');
+  assert.equal(sent[1].method, 'Emulation.setUserAgentOverride');
+
+  applied.cleanup();
+  assert.equal(listeners.has('page'), false, 'cleanup must detach context page listener');
+});
+
+test('browser.waitForProfileUnlock polls lockfile release and times out cleanly', async () => {
+  const immediate = await browserMod.waitForProfileUnlock({
+    timeoutMs: 300,
+    pollMs: 20,
+    isLockedFn: () => false,
+  });
+  assert.equal(immediate.unlocked, true);
+
+  let checks = 0;
+  const released = await browserMod.waitForProfileUnlock({
+    timeoutMs: 500,
+    pollMs: 25,
+    isLockedFn: () => {
+      checks++;
+      return checks < 3;
+    },
+  });
+  assert.equal(released.unlocked, true);
+  assert.equal(checks, 3);
+
+  const timedOut = await browserMod.waitForProfileUnlock({
+    timeoutMs: 70,
+    pollMs: 20,
+    isLockedFn: () => true,
+  });
+  assert.equal(timedOut.unlocked, false);
+  assert.ok(timedOut.waitedMs >= 50);
+});
+
 test('static checks match Independent-Audit-Patch fixes', () => {
   const driverSrc = fs.readFileSync(path.join(REPO, 'src/gemini/driver.mjs'), 'utf8');
   assert.ok(driverSrc.includes('sawPreviewOrSpinner'));
@@ -1099,6 +1208,10 @@ test('static checks match Independent-Audit-Patch fixes', () => {
 
   const browserSrc = fs.readFileSync(path.join(REPO, 'src/gemini/browser.mjs'), 'utf8');
   assert.ok(browserSrc.includes('spawnDetachedProcess'));
+  assert.equal(browserSrc.includes('--user-agent='), false, 'BUG-006: must not pass hardcoded --user-agent flag');
+  assert.ok(browserSrc.includes('applyHeadlessClientHintsOverride'));
+  assert.ok(browserSrc.includes('let child = null;'), 'BUG-007: child must be declared outside if (foreground)');
+  assert.ok(browserSrc.includes('waitForProfileUnlock({ timeoutMs: 2500, pollMs: 100 })'), 'BUG-008: stopDaemon lockfile poll');
 
   const clientSrc = fs.readFileSync(path.join(REPO, 'src/hub/client.mjs'), 'utf8');
   assert.ok(clientSrc.includes('spawnDetachedProcess'));
