@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
+import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { chromium } from 'playwright-core';
 import { spawnDetachedProcess } from '../shared/detached-spawn.mjs';
@@ -77,10 +78,9 @@ function findFreePort(preferredPort = DEFAULT_CDP_PORT) {
   });
 }
 
-function isProfileLocked() {
-  const profileDir = getBraveProfileDir();
+function isProfileLocked(profileDir = getBraveProfileDir()) {
   // On Windows, Chromium uses lockfile inside user-data-dir when running
-  const lockfile = `${profileDir}\\lockfile`;
+  const lockfile = path.join(profileDir, 'lockfile');
   if (!fs.existsSync(lockfile)) return false;
   try {
     const fd = fs.openSync(lockfile, 'r+');
@@ -88,6 +88,112 @@ function isProfileLocked() {
     return false;
   } catch (err) {
     return err.code === 'EBUSY' || err.code === 'EPERM' || err.code === 'EACCES';
+  }
+}
+
+const SESSION_DIR_FILE_RE = /^(?:session|tabs)_/i;
+const LEGACY_SESSION_FILE_RE = /^(?:current|last) (?:session|tabs)$/i;
+
+export function pruneStaleBraveSessions(
+  profileDir = getBraveProfileDir(),
+  { isLockedFn } = {}
+) {
+  const checkLocked = typeof isLockedFn === 'function' ? isLockedFn : () => isProfileLocked(profileDir);
+  if (!profileDir || checkLocked()) {
+    return {
+      prunedCount: 0,
+      skippedLocked: Boolean(profileDir),
+      errors: [],
+    };
+  }
+
+  let prunedCount = 0;
+  const errors = [];
+
+  const scanTargets = [
+    { dir: path.join(profileDir, 'Default', 'Sessions'), pattern: SESSION_DIR_FILE_RE },
+    { dir: path.join(profileDir, 'Default'), pattern: LEGACY_SESSION_FILE_RE },
+  ];
+
+  for (const { dir, pattern } of scanTargets) {
+    if (!fs.existsSync(dir)) continue;
+    let entries = [];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch (err) {
+      if (err?.code !== 'ENOENT') {
+        errors.push({ file: dir, code: err?.code || 'ERR', message: err?.message || String(err) });
+      }
+      continue;
+    }
+
+    for (const entry of entries) {
+      if (!entry.isFile() || !pattern.test(entry.name)) continue;
+      const fullPath = path.join(dir, entry.name);
+      try {
+        fs.unlinkSync(fullPath);
+        prunedCount++;
+      } catch (err) {
+        if (err?.code === 'ENOENT') continue;
+        errors.push({ file: fullPath, code: err?.code || 'ERR', message: err?.message || String(err) });
+      }
+    }
+  }
+
+  return {
+    prunedCount,
+    skippedLocked: false,
+    errors,
+  };
+}
+
+export async function closeOpenPagesBestEffort(browser, { timeoutMs = 2000 } = {}) {
+  let timer = null;
+  const work = (async () => {
+    const contexts = typeof browser?.contexts === 'function' ? browser.contexts() : [];
+    const allPages = [];
+    for (const ctx of contexts) {
+      if (typeof ctx?.pages === 'function') {
+        for (const p of ctx.pages()) {
+          allPages.push(p);
+        }
+      }
+    }
+    if (!allPages.length) return;
+
+    // Keep one clean about:blank tab while closing extra tabs so closing the last tab
+    // never triggers an abrupt last-tab exit race before graceful CDP Browser.close().
+    const [firstPage, ...extraPages] = allPages;
+    for (const page of extraPages) {
+      try {
+        if (typeof page?.isClosed !== 'function' || !page.isClosed()) {
+          await page.close({ runBeforeUnload: false });
+        }
+      } catch {
+        // ignore per-page teardown errors
+      }
+    }
+    if (firstPage) {
+      try {
+        if (typeof firstPage?.isClosed !== 'function' || !firstPage.isClosed()) {
+          const url = typeof firstPage.url === 'function' ? String(firstPage.url() || '') : '';
+          if (url && url !== 'about:blank') {
+            await firstPage.goto('about:blank', { waitUntil: 'domcontentloaded', timeout: 800 });
+          }
+        }
+      } catch {
+        // ignore best-effort blanking error
+      }
+    }
+  })();
+
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(resolve, Math.max(0, timeoutMs));
+  });
+  try {
+    await Promise.race([work, timeout]);
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 
@@ -253,39 +359,55 @@ export async function getDaemonStatus() {
 export async function stopDaemon() {
   const state = readDaemonState();
   const status = await getDaemonStatus();
+  const profileDir = status.profileDir || state?.profileDir || getBraveProfileDir();
+  let unlock = { unlocked: false, waitedMs: 0 };
+  let sessionPrune = { prunedCount: 0, skippedLocked: true, errors: [] };
 
-  if (status.running) {
-    // Try graceful CDP Browser.close first so Brave flushes cookies/profile cleanly!
-    try {
-      const browser = await chromium.connectOverCDP(`http://127.0.0.1:${status.port}`);
-      const cdp = await browser.newBrowserCDPSession();
-      await cdp.send('Browser.close').catch(() => {});
-      await browser.close().catch(() => {});
-    } catch {
-      // fall through to process kill
-    }
+  try {
+    if (status.running) {
+      // Try graceful CDP Browser.close first so Brave flushes cookies/profile cleanly!
+      try {
+        const browser = await chromium.connectOverCDP(`http://127.0.0.1:${status.port}`);
+        await closeOpenPagesBestEffort(browser, { timeoutMs: 2000 }).catch(() => {});
+        const cdp = await browser.newBrowserCDPSession();
+        await cdp.send('Browser.close').catch(() => {});
+        await browser.close().catch(() => {});
+      } catch {
+        // fall through to process kill
+      }
 
-    // Wait up to 4s for graceful shutdown
-    const deadline = Date.now() + 4000;
-    while (Date.now() < deadline) {
-      const stillUp = await probeCdp(status.port, 400);
-      if (!stillUp) break;
-      await new Promise((r) => setTimeout(r, 200));
-    }
+      // Wait up to 4s for graceful shutdown
+      const deadline = Date.now() + 4000;
+      while (Date.now() < deadline) {
+        const stillUp = await probeCdp(status.port, 400);
+        if (!stillUp) break;
+        await new Promise((r) => setTimeout(r, 200));
+      }
 
-    if ((await probeCdp(status.port, 400)) && state?.pid) {
+      if ((await probeCdp(status.port, 400)) && state?.pid) {
+        killPidTreeWindows(state.pid);
+      }
+    } else if (state?.pid) {
       killPidTreeWindows(state.pid);
     }
-  } else if (state?.pid) {
-    killPidTreeWindows(state.pid);
+  } finally {
+    clearDaemonState();
+    unlock = await waitForProfileUnlock({
+      timeoutMs: 2500,
+      pollMs: 100,
+      isLockedFn: () => isProfileLocked(profileDir),
+    });
+    sessionPrune = unlock.unlocked
+      ? pruneStaleBraveSessions(profileDir, { isLockedFn: () => isProfileLocked(profileDir) })
+      : { prunedCount: 0, skippedLocked: true, errors: [] };
   }
 
-  clearDaemonState();
-  const unlock = await waitForProfileUnlock({ timeoutMs: 2500, pollMs: 100 });
   return {
     stopped: true,
     profileUnlocked: unlock.unlocked,
     unlockWaitMs: unlock.waitedMs,
+    sessionsPruned: sessionPrune.prunedCount,
+    sessionPruneSkippedLocked: sessionPrune.skippedLocked,
   };
 }
 
@@ -307,6 +429,8 @@ export async function ensureHeadlessDaemon({ headless = true, minimized = false,
 
   const bravePath = findBraveExecutable();
   const profileDir = getBraveProfileDir();
+  // BUG-014: Clear stale restored windows/tabs on cold start (profile confirmed unlocked)
+  pruneStaleBraveSessions(profileDir, { isLockedFn: () => isProfileLocked(profileDir) });
   const port = await findFreePort(DEFAULT_CDP_PORT);
 
   const args = [
@@ -315,6 +439,8 @@ export async function ensureHeadlessDaemon({ headless = true, minimized = false,
     '--remote-debugging-address=127.0.0.1',
     '--no-first-run',
     '--no-default-browser-check',
+    '--disable-session-crashed-bubble',
+    '--no-restore-session-state',
     '--lang=en-US',
     '--window-size=1366,900',
     '--disable-background-timer-throttling',
@@ -425,12 +551,16 @@ export async function launchInteractiveLogin({ detach = true, url = 'https://gem
 
   const bravePath = findBraveExecutable();
   const profileDir = getBraveProfileDir();
+  // BUG-014: Clear stale restored windows/tabs before opening visible login window
+  pruneStaleBraveSessions(profileDir, { isLockedFn: () => isProfileLocked(profileDir) });
 
   // Launch genuine Brave with ZERO Playwright/automation flags so Google Sign-In succeeds cleanly
   const args = [
     `--user-data-dir=${profileDir}`,
     '--no-first-run',
     '--no-default-browser-check',
+    '--disable-session-crashed-bubble',
+    '--no-restore-session-state',
     '--lang=en-US',
     url,
   ];

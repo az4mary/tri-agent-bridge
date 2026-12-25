@@ -1,17 +1,18 @@
-# Tri-Agent Bridge — Pre-Compaction Checkpoint #15
+# Tri-Agent Bridge — Pre-Compaction Checkpoint #16
 
 ## Current State Snapshot
 - **Project Root (Permanent):** `E:\PROJECTS\GITHUB\az4mary\tri-agent-bridge` (Node.js `v22.23.1`, npm `10.9.8`, ESM, PowerShell 5.1)
-- **Dedicated Brave Profile (excluded from Git):** `C:\Users\murad\AppData\Local\tri-agent-bridge\brave-gemini-profile` (Google AI Pro `Nano Real Invest`; **Brave Shields confirmed BACK UP** on `gemini.google.com`, `SHIELDS_PREF: []`)
-- **Runtime State:** Clean — `0` active background tasks/subagents, headless Brave CDP stopped (`running: false`, `profileLockedByExternalProcess: false`), `tri-agent-hubd` stopped (`running: false`), zero temporary files left under `C:\Users\murad\.gemini\config\` (`hooks.json` removed, `st4-meta-probe` removed); `scratch\` holds only `two-way-hub-research-brief.md`, `julian-two-way-hub-report.md`, and `step3-neon-high-research-brief.md`.
-- **Pre-Compact Metrics (`2026-12-24 00:52`):**
-  - Context Window: `53% used` (`273.3K / 512K` — Instructions/tools `22.6K`, Conversation `250.7K`, Free `238.7K`)
-  - Quota: Gemini Weekly `70% left` (resets `5d 6h`), 5h `72% left` (resets `46m`); Claude/GPT Weekly `0% left` (resets `6h 10m`), 5h `100% left`
-  - Compaction count: `14` done -> running **#15**
-- **Git `master` (`tri-agent-bridge`):** Synced & pushed to `origin/master` (agreed-plan Step 1 Commits A/B/C + Phase 0 docs commit — **`25/25` `npm test` passing**, zero unapproved code edits):
-  - `1f4864d` `[Nadia Halvorsen] Harden Deep Research driver and seed engineering log` (Commit A)
-  - `06c75c1` `[Nadia Halvorsen] Fix headless Client Hints, foreground child scope, and lockfile unlock poll` (Commit B — `BUG-006` live-verified on `https://gemini.google.com/app`, `BUG-008` live-verified at `327–1064ms`)
-  - `c2cf326` `[Nadia Halvorsen] Add hard-time transient regex and existing-thread hydration wait` (Commit C — `BUG-009` live-verified on Marcus `job-96985b6a-8e6`: `baselineUserCount: 10, baselineCount: 10`; cold-start >12s timeout edge noted on `job-d99ecc09-26c`)
+- **Installed Local Browsers:** Brave `159.1.101.68` (already past Brave's `1.101.66` DBSC patch), Chrome `159.0.8154.113`, Edge `159.0.4402.78`
+- **Dedicated Brave Profile (excluded from Git):** `C:\Users\murad\AppData\Local\tri-agent-bridge\brave-gemini-profile` (Google AI Pro `Nano Real Invest`; Brave Shields **UP**, `Default\Sessions\` = `0` files, `Cookies` & `Preferences` intact)
+- **Runtime State:** Clean — `0` active background tasks, `0` active subagents, headless Brave CDP stopped (`running: false`, `profileLockedByExternalProcess: false`), `tri-agent-hubd` stopped (`running: false`), zero temporary files under `C:\Users\murad\.gemini\config\`; durable scratch files: `two-way-hub-research-brief.md`, `julian-two-way-hub-report.md`, `step3-neon-high-research-brief.md`, `julian-step3-updated-plan.md`, `marcus-bug014-step3-alignment.md`.
+- **Pre-Compact Metrics (`2026-12-25 08:02`):**
+  - Context Window: `36% used` (`186.7K / 512K` — Instructions/tools `23K`, Conversation `163.7K`, Free `325.3K`)
+  - Quota: Gemini Weekly `81% left` (resets `3d 23h`), 5h `85% left` (resets `2h 11m`); Claude/GPT Weekly `100% left`, 5h `100% left`
+  - Compaction count: `15` done -> running **#16**
+- **Git `master` (`tri-agent-bridge`):** Synced & pushed to `origin/master` (`27/27` `npm test` passing; prior base `5f185c0` `[Architect] Add Advanced Research Technical Findings documentation` on top of `bd0d1b8` `[Architect] Deep-Resrach-Gemini-Web-Transport-Freeze-Analysis.md` and `3800292`):
+  - **Latest (`BUG-014` / `FIX-008`, Marcus Vance signed off `job-2346b9b4-49a`):** `src/gemini/browser.mjs` (`pruneStaleBraveSessions`, `closeOpenPagesBestEffort`, unconditional `finally` unlock+prune in `stopDaemon()`, `--disable-session-crashed-bubble` + `--no-restore-session-state` in `ensureHeadlessDaemon` & `launchInteractiveLogin`, non-destructive `connectGeminiBrowser`), `test/bridge.test.mjs` (`27/27`), `docs/ENGINEERING_LOG.md`, and `progress.md`. Live `daemon start` -> `daemon stop` verified `sessionsPruned: 1`, `sessionsAfter: []`, `running: false`, `profileLockedByExternalProcess: false`.
+  - **Step 3 Reports Audited & Parked Pending Owner Direction (NO Step 3 / Track A / Track B code or tests started):** Both Julian Mercer reports (`docs/Advanced-Research-Technical-Findings.md` `27.7 KB` & `docs/Deep-Resrach-Gemini-Web-Transport-Freeze-Analysis.md` `583.6 KB`, 84 citations) analyzed via read-only subagents and cross-checked with Marcus Vance (`job-2346b9b4-49a`, saved at `scratch\marcus-bug014-step3-alignment.md`); awaiting explicit `Architect (Owner)` instruction before taking any Step 3 / Track A / Track B action.
+  - Prior Step 1 pushed commits: `1f4864d` (Commit A), `06c75c1` (Commit B), `c2cf326` (Commit C), `3800292` (Phase 0 `ST1`–`ST6` docs).
 - **Phase 0 Smoke Matrix (`ST1`–`ST6`) Completed & Aligned with Marcus Vance (`819ad4b8408fa813`, `job-96985b6a-8e6` & `job-d99ecc09-26c`):**
   - **ST1 (PASS):** `PreToolUse` `deny` AND `force_ask` both override `AGENT_PERMISSION_PRESET_TURBO`; child subagents inherit parent `rootConversationId` in stdin JSON and get hard-denied; latency `95–107ms` via space-free `C:\PROGRA~1\nodejs\node.exe`. Caught **`BUG-013`** (`P0-Security`: quoted `"C:\Program Files\nodejs\node.exe"` fails under `cmd.exe /c` -> silent fail-open) and **`EDGE-010`** (`hooks.json` applies immediately to new chats, not already-open chats).
   - **ST2 (PASS):** Confirmed `EDGE-009` (`agentapi.bat` + `shell: false` -> `EINVAL`); direct `language_server.exe agentapi send-message` (`shell: false, windowsHide: true`, no `--as-user`) wakes initialized (`>= 1` turn) `IDLE` conversations cleanly as `<SYSTEM_MESSAGE>` (`source: "SYSTEM"`) with verbatim multiline + fenced-code preservation, and supports cross-project targeting when `ANTIGRAVITY_CONVERSATION_ID` is unset (Sidecar env) + `ANTIGRAVITY_PROJECT_ID` matches target `metadata.projectId`.
@@ -23,7 +24,7 @@
 - **Marcus Vance (`819ad4b8408fa813`) Locked-In Guardrails for Next Owner-Approved Plan:**
   - From `job-96985b6a-8e6`: (1) persist `hooksInstalledAt` and fail-closed (`conversation_predates_hooks`) if `metadata.createTime < hooksInstalledAt`; (2) deploy space-free `%LOCALAPPDATA%\tri-agent-bridge\bin\hook-runner.cmd` and run `<500ms` self-test via exact `cmd.exe /c <hooks.json command>`; (3) restrict `call_mcp_tool` under read-only lease strictly to `ServerName === 'tri-agent-hub'` and `ToolName` in `['hub_reply', 'hub_status', 'thread_read']` (deny `agent_run`, `broker_start`, `daemon_stop`).
   - From `job-d99ecc09-26c`: (4) start-anchored, length-bounded (`<= 220` chars) `/^I seem to be encountering an error/i` in `detectTransientGeminiError`; (5) `watermarks.json` keyed on `message-content-id-r_<16hex>` (fallback `div.conversation-container[id]`) paired with `contentHash`; (6) `watcher.mjs` / `envelope.mjs` parses raw DOM `innerText` (or unescapes `\[`/`\]`/`\_`) and tolerates single-`<p>` reflow (`EDGE-014`).
-- **Git `main` (`E:\PROJECTS\GITHUB\az4mary\Agent_Skills`):** Clean & synced with `origin/main` at `1547ea1` (`[Nadia Halvorsen] Add Agent Git Commit & Push skill draft`).
+- **Git `main` (`E:\PROJECTS\GITHUB\az4mary\Agent_Skills`):** Clean & synced with `origin/main` at `02f8a74`.
 
 ## Original `/grill-me` Topology (`step_index: 17`)
 - `A1: (Recommended) Bidirectional Antigravity <-> Codex + shared Gemini Web bridge — Antigravity and Codex can each message/delegate to the other and call Gemini Web via a shared local CLI/MCP hub`
@@ -70,7 +71,17 @@
 - **Write discipline:** Always ask before writing any files outside the active project folder.
 - **Conversation quality:** Avoid pre-baked recap prompts and heavy XML-style envelopes when testing real peer dialogue.
 - **No workarounds:** Fix root causes directly. Do **not** recommend or apply workarounds such as downgrading an agent's thinking level (e.g., `Neon High` -> `Neon`).
-- **Always stop headless CDP after every test or real session:** Run `node E:\PROJECTS\GITHUB\az4mary\tri-agent-bridge\bin\gemini-web.mjs daemon stop` after every test/real session and confirm `running: false`.
+- **Always stop headless CDP after every test or real session:** Run `node E:\PROJECTS\GITHUB\az4mary\tri-agent-bridge\bin\gemini-web.mjs daemon stop` after every test/real session and confirm `running: false` and `profileLockedByExternalProcess: false`.
+- **Brave session-restore hygiene & prevention (`BUG-014` / `FIX-008`, `2026-12-25`):**
+  - Never launch the dedicated Brave profile (`brave-gemini-profile`) via raw `brave.exe` commands that bypass `src/gemini/browser.mjs` (`ensureHeadlessDaemon` / `launchInteractiveLogin`) or omit `--disable-session-crashed-bubble` and `--no-restore-session-state`.
+  - Always stop Brave CDP cleanly through `gemini-web.mjs daemon stop` (which closes extra tabs, blanks the remaining tab before `Browser.close()`, waits for Windows lockfile release, and prunes `Default\Sessions\{Session,Tabs}_*` and legacy `Default\{Current,Last} {Session,Tabs}` inside `finally`) — never kill Brave raw and leave stale session files behind, and never prune profile files while `isProfileLocked()` is `true` (and never delete `Cookies`, `Network\Cookies`, `Preferences`, or `Local State`).
+  - Do **not** blindly close tabs inside `connectGeminiBrowser()` (subsequent connections must remain non-destructive to concurrent/pinned tabs).
+  - If Google `/sorry/index` or any anti-bot/CAPTCHA challenge appears, fail fast immediately, stop Brave CDP cleanly, and report to `Architect (Owner)` — never retry blindly or attempt to bypass it.
+- **Single-source instructions, skill boundaries & `AGENTS.md` gate (`2026-12-25`):**
+  - Never duplicate the same instructions across multiple files (e.g., both `SKILL.md` and `AGENTS.md`) — keep each rule in a single source of truth to avoid future instruction conflicts and cleanup overhead.
+  - Keep system/governance instructions out of skills: skills should focus strictly on **how and when to use** a specific capability, without repeating hub usage instructions across other skills when a single hub skill exists.
+  - Keep skills **local**.
+  - **Always check with `Architect (Owner)` before making any changes to `AGENTS.md`.**
 - **Do NOT send test messages to Owen Callahan (`7ec45b3b5897feaf`):** Preserve Owen's context for real work.
 - **Git commit identity & title convention (matching `b6a0db6`):** Always pass your own agent identity per commit via `git -c user.name="<First Last>" -c user.email="<slug>@example.invalid"` (do not overwrite the user's global git config) and prefix the commit title with `[<First Last>] <summary>` (e.g., `[Claudetech] ...`, `[Nadia Halvorsen] ...`).
 - **Auto-document rules & findings immediately:** Record every new rule, gotcha, and live test finding in `progress.md` as it happens so other agents never repeat the same mistakes.

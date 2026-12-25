@@ -1165,6 +1165,117 @@ test('browser.waitForProfileUnlock polls lockfile release and times out cleanly'
   assert.ok(timedOut.waitedMs >= 50);
 });
 
+test('browser.pruneStaleBraveSessions removes session/tab restore files safely and is strict no-op when locked (BUG-014)', async () => {
+  const fakeProfile = path.join(tmpDataDir, 'fake-brave-profile');
+  const defaultDir = path.join(fakeProfile, 'Default');
+  const sessionsDir = path.join(defaultDir, 'Sessions');
+  const networkDir = path.join(defaultDir, 'Network');
+  fs.mkdirSync(sessionsDir, { recursive: true });
+  fs.mkdirSync(networkDir, { recursive: true });
+
+  // Seed stale session/tab files (mixed casing for Windows case-insensitivity)
+  const staleFiles = [
+    path.join(sessionsDir, 'Session_13442572437760372'),
+    path.join(sessionsDir, 'session_lowercase'),
+    path.join(sessionsDir, 'Tabs_13442572438560532'),
+    path.join(sessionsDir, 'TABS_UPPERCASE'),
+    path.join(defaultDir, 'Current Session'),
+    path.join(defaultDir, 'current tabs'),
+    path.join(defaultDir, 'Last Session'),
+    path.join(defaultDir, 'LAST TABS'),
+  ];
+  for (const f of staleFiles) {
+    fs.writeFileSync(f, 'stale-session-data', 'utf8');
+  }
+
+  // Seed protected profile state that MUST NEVER be deleted
+  const protectedFiles = [
+    path.join(fakeProfile, 'Local State'),
+    path.join(defaultDir, 'Preferences'),
+    path.join(defaultDir, 'Cookies'),
+    path.join(networkDir, 'Cookies'),
+    path.join(sessionsDir, 'unrelated.txt'),
+  ];
+  for (const f of protectedFiles) {
+    fs.writeFileSync(f, 'keep-me', 'utf8');
+  }
+
+  // 1. Strict no-op when profile is locked
+  const lockedRes = browserMod.pruneStaleBraveSessions(fakeProfile, { isLockedFn: () => true });
+  assert.equal(lockedRes.prunedCount, 0);
+  assert.equal(lockedRes.skippedLocked, true);
+  assert.deepEqual(lockedRes.errors, []);
+  for (const f of [...staleFiles, ...protectedFiles]) {
+    assert.equal(fs.existsSync(f), true, `locked prune must not touch ${path.basename(f)}`);
+  }
+
+  // 2. Unlocked prune removes ONLY stale session/tab files and preserves Cookies/Preferences/Local State
+  const unlockedRes = browserMod.pruneStaleBraveSessions(fakeProfile, { isLockedFn: () => false });
+  assert.equal(unlockedRes.prunedCount, staleFiles.length);
+  assert.equal(unlockedRes.skippedLocked, false);
+  assert.deepEqual(unlockedRes.errors, []);
+  for (const f of staleFiles) {
+    assert.equal(fs.existsSync(f), false, `unlocked prune should remove ${path.basename(f)}`);
+  }
+  for (const f of protectedFiles) {
+    assert.equal(fs.existsSync(f), true, `unlocked prune must preserve ${f}`);
+  }
+
+  // 3. Re-running on clean profile is an idempotent no-op
+  const repeatRes = browserMod.pruneStaleBraveSessions(fakeProfile, { isLockedFn: () => false });
+  assert.equal(repeatRes.prunedCount, 0);
+  assert.equal(repeatRes.skippedLocked, false);
+  assert.deepEqual(repeatRes.errors, []);
+});
+
+test('browser.closeOpenPagesBestEffort closes extra tabs, blanks first tab, and respects timeout (BUG-014)', async () => {
+  const events = [];
+  const p1 = {
+    isClosed: () => false,
+    url: () => 'https://gemini.google.com/app/819ad4b8408fa813',
+    async goto(u) {
+      events.push(`goto:${u}`);
+    },
+    async close() {
+      events.push('close:p1');
+    },
+  };
+  const p2 = {
+    isClosed: () => false,
+    url: () => 'https://gemini.google.com/app/aae1894419da0183',
+    async close(opts) {
+      events.push(`close:p2:${opts?.runBeforeUnload}`);
+    },
+  };
+  const p3 = {
+    isClosed: () => false,
+    url: () => 'https://gemini.google.com/app/36549061a6bebbbb',
+    async close() {
+      events.push('close:p3:err');
+      throw new Error('Target closed');
+    },
+  };
+  await browserMod.closeOpenPagesBestEffort(
+    { contexts: () => [{ pages: () => [p1, p2, p3] }] },
+    { timeoutMs: 1000 }
+  );
+  assert.deepEqual(events, ['close:p2:false', 'close:p3:err', 'goto:about:blank']);
+
+  // Hanging page close must not exceed timeoutMs
+  const started = Date.now();
+  const hungPage = {
+    isClosed: () => false,
+    url: () => 'https://gemini.google.com/app',
+    goto: () => new Promise(() => {}),
+    close: () => new Promise(() => {}),
+  };
+  await browserMod.closeOpenPagesBestEffort(
+    { contexts: () => [{ pages: () => [hungPage, hungPage] }] },
+    { timeoutMs: 80 }
+  );
+  assert.ok(Date.now() - started < 500, 'closeOpenPagesBestEffort must honor timeoutMs');
+});
+
 test('driver.waitForExistingThreadHydration uses attached state and waits for hNvQHb turn counts to stabilize', async () => {
   const waitCalls = [];
   const snapshots = [
@@ -1277,7 +1388,11 @@ test('static checks match Independent-Audit-Patch fixes', () => {
   assert.equal(browserSrc.includes('--user-agent='), false, 'BUG-006: must not pass hardcoded --user-agent flag');
   assert.ok(browserSrc.includes('applyHeadlessClientHintsOverride'));
   assert.ok(browserSrc.includes('let child = null;'), 'BUG-007: child must be declared outside if (foreground)');
-  assert.ok(browserSrc.includes('waitForProfileUnlock({ timeoutMs: 2500, pollMs: 100 })'), 'BUG-008: stopDaemon lockfile poll');
+  assert.ok(browserSrc.includes('isLockedFn: () => isProfileLocked(profileDir)'), 'BUG-008/014: lockfile poll uses profileDir');
+  assert.ok(browserSrc.includes('pruneStaleBraveSessions'), 'BUG-014: must prune stale Brave session files');
+  assert.ok(browserSrc.includes('closeOpenPagesBestEffort'), 'BUG-014: stopDaemon must clean open tabs before Browser.close');
+  assert.ok(browserSrc.includes('--disable-session-crashed-bubble'), 'BUG-014: disable crash restore banner');
+  assert.ok(browserSrc.includes('--no-restore-session-state'), 'BUG-014: disable Chromium session restore');
 
   const clientSrc = fs.readFileSync(path.join(REPO, 'src/hub/client.mjs'), 'utf8');
   assert.ok(clientSrc.includes('spawnDetachedProcess'));
