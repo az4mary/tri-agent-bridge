@@ -1,8 +1,9 @@
 {
   "name": "tri-agent-hub",
   "displayName": "Tri-Agent Hub",
-  "version": "0.1.0",
-  "description": "Local 3-way communication hub connecting Antigravity Desktop, Codex Desktop, and Gemini Web App (invisible headless Brave CDP).",
+  "version": "0.2.0",
+  "disabled": true,
+  "description": "Local 3-way communication hub connecting Antigravity Desktop, Codex Desktop, and Gemini Web App (isolated stock Chrome 159 / Brave CDP). Staged disabled until Owner explicitly enables.",
   "license": "MIT",
   "keywords": [
     "codex",

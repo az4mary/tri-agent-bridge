@@ -1,5 +1,6 @@
-import { getDaemonStatus } from '../../gemini/browser.mjs';
+import { getDaemonStatus, stopDaemon } from '../../gemini/browser.mjs';
 import { listThreads, readThread, sendMessage } from '../../gemini/driver.mjs';
+import { getBrowserEngine } from '../../gemini/paths.mjs';
 
 export class GeminiAdapter {
   constructor({ registry, logger }) {
@@ -9,12 +10,14 @@ export class GeminiAdapter {
     this.activeJobs = 0;
   }
 
-  async getStatus() {
+  async getStatus({ engine = null } = {}) {
     try {
-      const daemon = await getDaemonStatus();
+      const resolvedEngine = getBrowserEngine(engine);
+      const daemon = await getDaemonStatus({ engine: resolvedEngine });
       return {
         available: Boolean(daemon?.running),
         daemonRunning: Boolean(daemon?.running),
+        engine: daemon?.engine || resolvedEngine,
         port: daemon?.port || null,
         activeJobs: this.activeJobs,
       };
@@ -22,10 +25,15 @@ export class GeminiAdapter {
       return {
         available: false,
         daemonRunning: false,
+        engine: getBrowserEngine(engine),
         error: err.message,
         activeJobs: this.activeJobs,
       };
     }
+  }
+
+  async stopBrowserDaemon({ engine = null } = {}) {
+    return stopDaemon({ engine: engine || getBrowserEngine() });
   }
 
   _enqueue(fn, signal = null) {

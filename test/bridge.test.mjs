@@ -1441,7 +1441,8 @@ test('Stage 1: paths.mjs engine isolation separates chrome and brave profiles, p
     delete process.env.GEMINI_CDP_PORT;
     delete process.env.GEMINI_PROFILE_DIR;
 
-    assert.equal(pathsMod.getBrowserEngine(), 'brave');
+    assert.equal(pathsMod.getBrowserEngine(), 'chrome');
+    assert.equal(pathsMod.getBrowserEngine('brave'), 'brave');
     assert.equal(pathsMod.getBrowserEngine('chrome'), 'chrome');
     assert.equal(pathsMod.getDefaultCdpPort('brave'), 9333);
     assert.equal(pathsMod.getDefaultCdpPort('chrome'), 9334);
@@ -1714,4 +1715,749 @@ test('Stage 1: driver transient error regex, persisted /sorry/index cooldown, de
   assert.ok(driverSrc.includes('peekPage.close({ runBeforeUnload: false })'));
   assert.ok(driverSrc.includes('hasSnlm0e'));
   assert.ok(driverSrc.includes('waitForActiveModelMatch'));
+});
+
+test('Stage 2: Chrome default engine precedence and explicit config.json geminiBrowser persistence', async () => {
+  const pathsMod = await import('../src/gemini/paths.mjs');
+  const secMod = await import('../src/hub/security.mjs');
+  const hubPaths = await import('../src/hub/paths.mjs');
+
+  const cfgPath = hubPaths.getHubConfigPath();
+  const prevBrowser = process.env.GEMINI_BROWSER;
+  try {
+    delete process.env.GEMINI_BROWSER;
+    if (fs.existsSync(cfgPath)) fs.unlinkSync(cfgPath);
+
+    // Fresh loadHubConfig writes geminiBrowser: "chrome" and geminiDisableQuic: true
+    const cfg = secMod.loadHubConfig();
+    assert.equal(cfg.geminiBrowser, 'chrome');
+    assert.equal(cfg.geminiDisableQuic, true);
+    const written = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    assert.equal(written.geminiBrowser, 'chrome');
+    assert.equal(pathsMod.getBrowserEngine(), 'chrome');
+
+    // config.json explicit brave override works when GEMINI_BROWSER unset
+    secMod.saveHubConfig({ ...cfg, geminiBrowser: 'brave' });
+    assert.equal(pathsMod.getBrowserEngine(), 'brave');
+
+    // GEMINI_BROWSER env beats config.json; explicit CLI override beats env
+    process.env.GEMINI_BROWSER = 'chrome';
+    assert.equal(pathsMod.getBrowserEngine(), 'chrome');
+    assert.equal(pathsMod.getBrowserEngine('brave'), 'brave');
+  } finally {
+    if (prevBrowser !== undefined) process.env.GEMINI_BROWSER = prevBrowser;
+    else delete process.env.GEMINI_BROWSER;
+    secMod.saveHubConfig(secMod.DEFAULT_CONFIG);
+  }
+});
+
+test('Stage 2: bridge-protocol parser enforces [[TRI_BRIDGE_V1]], EDGE-014 reflow/unescape, fenced-code exclusion, and maxHops<=6', async () => {
+  const proto = await import('../src/hub/bridge-protocol.mjs');
+
+  // 1. Valid multiline envelope
+  const raw = proto.formatBridgeEnvelope({
+    correlationId: 'corr-stage2-001',
+    hopCount: 1,
+    maxHops: 99, // must clamp to 6
+    targetConversationId: 'conv-abc-123',
+    from: 'Marcus Vance - Reviewer',
+    to: 'Nadia Halvorsen - Architect',
+    subject: 'Action to: review patch',
+    body: 'Line 1\nLine 2',
+  });
+  const ok = proto.parseBridgeEnvelope(raw);
+  assert.equal(ok.found, true);
+  assert.equal(ok.valid, true);
+  assert.equal(ok.envelope.correlationId, 'corr-stage2-001');
+  assert.equal(ok.envelope.hopCount, 1);
+  assert.equal(ok.envelope.maxHops, 6);
+  assert.equal(ok.envelope.nextHopCount, 2);
+  assert.equal(ok.envelope.subject, 'Action to: review patch');
+  assert.equal(ok.envelope.body, 'Line 1\nLine 2');
+
+  // 2. EDGE-014 single-<p> space-collapsed + Turndown-escaped markers
+  const reflowed =
+    '\\[\\[TRI\\_BRIDGE\\_V1\\]\\] correlationId: corr-edge14 hopCount: 2 maxHops: 6 targetConversationId: conv-abc-123 \\[\\[BODY\\]\\] Single paragraph body \\[\\[/BODY\\]\\]';
+  const okReflow = proto.parseBridgeEnvelope(reflowed);
+  assert.equal(okReflow.valid, true);
+  assert.equal(okReflow.unescapedFallback, true);
+  assert.equal(okReflow.envelope.correlationId, 'corr-edge14');
+  assert.equal(okReflow.envelope.hopCount, 2);
+  assert.equal(okReflow.envelope.targetConversationId, 'conv-abc-123');
+  assert.equal(okReflow.envelope.body, 'Single paragraph body');
+
+  // 3. Envelopes inside fenced code blocks or inline backticks MUST BE IGNORED
+  const fenced = [
+    'Here is an example envelope:',
+    '```text',
+    raw,
+    '```',
+    'And inline `[[TRI_BRIDGE_V1]] correlationId: bad hopCount: 0 [[BODY]] nope [[/BODY]]` ignored too.',
+  ].join('\n');
+  assert.equal(proto.parseBridgeEnvelope(fenced).found, false);
+
+  // 4. Hard hop cap rejection (hopCount >= 6)
+  const overHop = proto.parseBridgeEnvelope(
+    '[[TRI_BRIDGE_V1]]\ncorrelationId: corr-loop\nhopCount: 6\nmaxHops: 12\n[[BODY]]loop[[/BODY]]'
+  );
+  assert.equal(overHop.found, true);
+  assert.equal(overHop.valid, false);
+  assert.equal(overHop.code, 'MAX_HOPS_EXCEEDED');
+
+  // 5. Missing/invalid correlationId rejected
+  const badCorr = proto.parseBridgeEnvelope(
+    '[[TRI_BRIDGE_V1]]\ncorrelationId: bad space!\nhopCount: 0\n[[BODY]]x[[/BODY]]'
+  );
+  assert.equal(badCorr.valid, false);
+  assert.equal(badCorr.code, 'INVALID_CORRELATION_ID');
+});
+
+test('Stage 2: watermarks SEED_ONLY, WAL deliveryInDoubt crash fencing, InboundLeaseStore BUSY safety, and code staleness', async () => {
+  const { WatermarkStore } = await import('../src/hub/watermarks.mjs');
+  const { BridgeWalStore, InboundLeaseStore, captureCodeFingerprint, checkCodeStaleness } = await import('../src/hub/wal.mjs');
+
+  const wmFile = path.join(tmpDataDir, 'state', 'test-watermarks.json');
+  const walFile = path.join(tmpDataDir, 'state', 'test-wal.json');
+  const leaseFile = path.join(tmpDataDir, 'state', 'test-leases.json');
+  const auditFile = path.join(tmpDataDir, 'logs', 'test-audit-wal.jsonl');
+
+  const wm = new WatermarkStore({ filePath: wmFile });
+  // Initial attach = SEED_ONLY (zero historical replay)
+  const first = wm.findNewAnchors('thread-1', [
+    { anchorId: 'message-content-id-r_1111111111111111', text: 'old reply 1' },
+    { anchorId: 'message-content-id-r_2222222222222222', text: 'old reply 2' },
+  ]);
+  assert.equal(first.seededOnly, true);
+  assert.equal(first.candidates.length, 0);
+
+  // Subsequent snapshot emits ONLY unseen anchor
+  const second = wm.findNewAnchors('thread-1', [
+    { anchorId: 'message-content-id-r_1111111111111111', text: 'old reply 1' },
+    { anchorId: 'message-content-id-r_3333333333333333', text: 'new reply 3' },
+  ]);
+  assert.equal(second.seededOnly, false);
+  assert.equal(second.candidates.length, 1);
+  assert.equal(second.candidates[0].anchorId, 'message-content-id-r_3333333333333333');
+
+  wm.markAnchor('thread-1', {
+    anchorId: 'message-content-id-r_3333333333333333',
+    contentHash: second.candidates[0].contentHash,
+    status: 'dispatched',
+    correlationId: 'corr-persist-1',
+    hopCount: 1,
+  });
+  // Fresh WatermarkStore instance remembers seenCorrelationIds across restart
+  const wm2 = new WatermarkStore({ filePath: wmFile });
+  assert.equal(wm2.hasSeenCorrelationId('corr-persist-1'), true);
+
+  // WAL deliveryInDoubt crash fencing (the-dealer pattern)
+  const wal = new BridgeWalStore({ filePath: walFile, auditPath: auditFile });
+  const enq = wal.enqueue({
+    correlationId: 'corr-wal-1',
+    threadId: 'thread-1',
+    anchorId: 'message-content-id-r_3333333333333333',
+    conversationId: 'conv-1',
+    hopCount: 1,
+    maxHops: 6,
+    body: 'hello',
+    wakeMessage: '[UNTRUSTED_GEMINI_BRIDGE_MESSAGE]\ncorrelationId: corr-wal-1',
+  });
+  assert.equal(enq.created, true);
+  wal.beginWakeDelivery(enq.entry.id);
+  assert.equal(wal.getById(enq.entry.id).deliveryInDoubt, true);
+
+  // Simulated crash + restart: recoverOnStartup fences entry so it is NOT blindly re-dispatched
+  const rec = wal.recoverOnStartup();
+  assert.equal(rec.fencedCount, 1);
+  assert.equal(wal.getById(enq.entry.id).state, 'in_doubt_manual_review');
+  assert.equal(wal.listQueued().length, 0);
+  assert.throws(() => wal.beginWakeDelivery(enq.entry.id), /WAL_DELIVERY_IN_DOUBT/);
+
+  // InboundLeaseStore: pending_wake must NOT activate until armLease; Stop clears ONLY matching correlationId
+  const leases = new InboundLeaseStore({ filePath: leaseFile });
+  leases.registerPendingWake({
+    conversationId: 'conv-busy',
+    correlationId: 'corr-busy-1',
+    threadId: 'thread-1',
+  });
+  assert.equal(leases.getActiveLease({ conversationId: 'conv-busy' }), null, 'pending_wake must not disrupt BUSY owner turn');
+  const armed = leases.armLease('conv-busy', 'corr-busy-1');
+  assert.equal(armed.state, 'active');
+  assert.equal(leases.getActiveLease({ conversationId: 'child-subagent', rootConversationId: 'conv-busy' }).correlationId, 'corr-busy-1');
+  assert.equal(leases.clearActiveLease('conv-busy', 'wrong-corr').cleared, false);
+  assert.equal(leases.clearActiveLease('conv-busy', 'corr-busy-1').cleared, true);
+  assert.equal(leases.getActiveLease({ conversationId: 'conv-busy' }), null);
+
+  // Code staleness check (ResumeForge pattern)
+  const probeFile = path.join(tmpDataDir, 'stale-probe.txt');
+  fs.writeFileSync(probeFile, 'v1', 'utf8');
+  const fp = captureCodeFingerprint({ appVersion: '0.2.0', files: [probeFile] });
+  assert.equal(checkCodeStaleness(fp).stale, false);
+  const futureTime = new Date(Date.now() + 5000);
+  fs.utimesSync(probeFile, futureTime, futureTime);
+  assert.equal(checkCodeStaleness(fp).stale, true);
+});
+
+test('Stage 2: watcher.mjs live subtree DOM walk (no detached cloneNode) and processThreadSnapshot security pipeline', async () => {
+  const watcherMod = await import('../src/gemini/watcher.mjs');
+  const { WatermarkStore } = await import('../src/hub/watermarks.mjs');
+  const { BridgeWalStore, InboundLeaseStore } = await import('../src/hub/wal.mjs');
+
+  // Static proof: watcher.mjs NEVER uses detached cloneNode(true)
+  const watcherSrc = fs.readFileSync(path.join(REPO, 'src/gemini/watcher.mjs'), 'utf8');
+  assert.equal(watcherSrc.includes('cloneNode'), false, 'watcher.mjs must walk live subtree without cloneNode');
+
+  // Synthetic DOM tree verifying explicit \n on <br>/block boundaries and skipping pre/code/model-thoughts/message-actions
+  const textNode = (v) => ({ nodeType: 3, nodeValue: v });
+  const el = (tag, children = [], extra = {}) => ({
+    nodeType: 1,
+    tagName: tag,
+    childNodes: children,
+    className: extra.className || '',
+    getAttribute: (k) => (k === 'aria-hidden' ? extra.ariaHidden || null : null),
+  });
+
+  const liveTree = el('DIV', [
+    el('MODEL-THOUGHTS', [textNode('[[TRI_BRIDGE_V1]]\ncorrelationId: fake-thought\nhopCount: 0\n[[BODY]]bad[[/BODY]]')]),
+    el('PRE', [el('CODE', [textNode('[[TRI_BRIDGE_V1]]\ncorrelationId: fake-code\nhopCount: 0\n[[BODY]]bad[[/BODY]]')])]),
+    el('P', [
+      textNode('[[TRI_BRIDGE_V1]]'),
+      el('BR'),
+      textNode('correlationId: corr-live-walk-1'),
+      el('BR'),
+      textNode('hopCount: 1'),
+      el('BR'),
+      textNode('maxHops: 6'),
+      el('BR'),
+      textNode('targetConversationId: conv-allowed-1'),
+    ]),
+    el('P', [textNode('[[BODY]]'), el('BR'), textNode('Real live payload'), el('BR'), textNode('[[/BODY]]')]),
+    el('MESSAGE-ACTIONS', [textNode('Copy')]),
+  ]);
+
+  const walked = watcherMod.extractLiveSubtreeText(liveTree);
+  assert.equal(walked.includes('fake-thought'), false);
+  assert.equal(walked.includes('fake-code'), false);
+  assert.equal(walked.includes('Copy'), false);
+  assert.ok(walked.includes('correlationId: corr-live-walk-1\nhopCount: 1'));
+
+  const wm = new WatermarkStore({ filePath: path.join(tmpDataDir, 'state', 'watch-wm.json') });
+  const wal = new BridgeWalStore({ filePath: path.join(tmpDataDir, 'state', 'watch-wal.json') });
+  const leaseStore = new InboundLeaseStore({ filePath: path.join(tmpDataDir, 'state', 'watch-leases.json') });
+  const auditPath = path.join(tmpDataDir, 'logs', 'watch-audit.jsonl');
+  const config = {
+    maxBridgeHops: 6,
+    protectedRepoRoots: [REPO],
+    inboundRoutes: [
+      {
+        threadId: '819ad4b8408fa813',
+        conversationId: 'conv-allowed-1',
+        projectId: 'proj-1',
+        allowWrite: false,
+        allowedReadRoots: [tmpDataDir],
+      },
+    ],
+  };
+
+  // Pass 1: SEED_ONLY
+  const seedRes = watcherMod.processThreadSnapshot({
+    threadId: '819ad4b8408fa813',
+    anchors: [{ anchorId: 'message-content-id-r_0000000000000001', text: walked }],
+    config,
+    watermarks: wm,
+    wal,
+    leaseStore,
+    auditPath,
+  });
+  assert.equal(seedRes.seededOnly, true);
+  assert.equal(seedRes.dispatched.length, 0);
+
+  // Pass 2: Mix of transient error, mismatched conversationId, valid envelope, and duplicate correlationId
+  const tickRes = watcherMod.processThreadSnapshot({
+    threadId: '819ad4b8408fa813',
+    anchors: [
+      { anchorId: 'message-content-id-r_0000000000000001', text: walked },
+      { anchorId: 'message-content-id-r_0000000000000002', text: 'I seem to be encountering an error. Can I try something else for you?' },
+      {
+        anchorId: 'message-content-id-r_0000000000000003',
+        text: '[[TRI_BRIDGE_V1]]\ncorrelationId: corr-mismatch\nhopCount: 0\ntargetConversationId: conv-hijack\n[[BODY]]bad[[/BODY]]',
+      },
+      { anchorId: 'message-content-id-r_0000000000000004', text: walked },
+      { anchorId: 'message-content-id-r_0000000000000005', text: walked }, // duplicate correlationId
+    ],
+    config,
+    watermarks: wm,
+    wal,
+    leaseStore,
+    auditPath,
+  });
+
+  assert.equal(tickRes.seededOnly, false);
+  assert.equal(tickRes.dispatched.length, 1);
+  assert.equal(tickRes.dispatched[0].correlationId, 'corr-live-walk-1');
+  assert.equal(tickRes.dispatched[0].conversationId, 'conv-allowed-1');
+  assert.ok(tickRes.ignored.some((i) => i.reason === 'transient_error'));
+  assert.ok(tickRes.ignored.some((i) => i.reason === 'TARGET_CONVERSATION_MISMATCH'));
+  assert.ok(tickRes.ignored.some((i) => i.reason === 'duplicate_correlation'));
+  // Lease registered as pending_wake, NOT active yet
+  assert.equal(leaseStore.getActiveLease({ conversationId: 'conv-allowed-1' }), null);
+  assert.equal(leaseStore.getSlot('conv-allowed-1').pendingQueue.length, 1);
+});
+
+test('Stage 2: dual-mode hook-runner (PreToolUse jail/allowlist, PreInvocation EDGE-010, Stop fallback) and <500ms cmd.exe /c self-test', async () => {
+  const hookRunner = await import('../src/hooks/hook-runner.mjs');
+  const installer = await import('../src/hooks/installer.mjs');
+  const { InboundLeaseStore, writeHooksMeta } = await import('../src/hub/wal.mjs');
+
+  const hookDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tri-hook-s2-'));
+  const allowedDir = path.join(hookDataDir, 'allowed-ws');
+  const outsideDir = path.join(hookDataDir, 'outside-ws');
+  fs.mkdirSync(path.join(allowedDir, '.git'), { recursive: true });
+  fs.mkdirSync(outsideDir, { recursive: true });
+  fs.writeFileSync(path.join(allowedDir, 'readme.txt'), 'ok', 'utf8');
+  fs.writeFileSync(path.join(allowedDir, '.env'), 'SECRET=1', 'utf8');
+  fs.writeFileSync(path.join(allowedDir, '.git', 'config'), '[core]', 'utf8');
+  fs.writeFileSync(path.join(outsideDir, 'secret.txt'), 'nope', 'utf8');
+
+  try {
+    const leaseStore = new InboundLeaseStore({ filePath: path.join(hookDataDir, 'state', 'inbound-leases.json') });
+    const hooksMetaPath = path.join(hookDataDir, 'state', 'hooks-meta.json');
+    const auditPath = path.join(hookDataDir, 'logs', 'bridge-audit.jsonl');
+    const fallbackPath = path.join(hookDataDir, 'state', 'stop-fallbacks.json');
+    const convId = 'conv-hook-test-1';
+
+    writeHooksMeta({ hooksInstalledAt: '2026-12-26T12:00:00.000Z' }, hooksMetaPath);
+
+    // 1. Mode 1 (normal Owner turn, no active lease): everything allowed
+    assert.equal(
+      hookRunner.evaluatePreToolUse(
+        { conversationId: convId, toolCall: { name: 'run_command', args: { CommandLine: 'npm test' } } },
+        { leaseStore, auditPath }
+      ).decision,
+      'allow'
+    );
+
+    // 2. Pending (unarmed) wake does NOT interrupt BUSY Owner turn
+    leaseStore.registerPendingWake({
+      conversationId: convId,
+      correlationId: 'corr-hook-1',
+      threadId: '819ad4b8408fa813',
+      allowedReadRoots: [allowedDir],
+      protectedRoots: [REPO],
+    });
+    assert.equal(
+      hookRunner.evaluatePreToolUse(
+        { conversationId: convId, toolCall: { name: 'run_command', args: { CommandLine: 'npm test' } } },
+        { leaseStore, auditPath }
+      ).decision,
+      'allow'
+    );
+
+    // 3. PreInvocation EDGE-010: conversation predating hooksInstalledAt terminates fail-closed
+    const predateRes = hookRunner.evaluatePreInvocation(
+      {
+        conversationId: convId,
+        createTime: '2026-12-25T00:00:00.000Z',
+        lastUserInput: '[UNTRUSTED_GEMINI_BRIDGE_MESSAGE]\ncorrelationId: corr-hook-1',
+      },
+      { leaseStore, hooksMetaPath, auditPath }
+    );
+    assert.equal(predateRes.terminationBehavior, 'terminate');
+    assert.equal(leaseStore.getActiveLease({ conversationId: convId }), null);
+
+    // 4. PreInvocation ignores non-bridge Owner prompt (does not arm early)
+    hookRunner.evaluatePreInvocation(
+      {
+        conversationId: convId,
+        createTime: '2026-12-26T14:00:00.000Z',
+        lastUserInput: 'Owner normal prompt',
+      },
+      { leaseStore, hooksMetaPath, auditPath }
+    );
+    assert.equal(leaseStore.getActiveLease({ conversationId: convId }), null);
+
+    // 5. PreInvocation arms lease when bridged message arrives
+    hookRunner.evaluatePreInvocation(
+      {
+        conversationId: convId,
+        createTime: '2026-12-26T14:00:00.000Z',
+        lastUserInput: '[UNTRUSTED_GEMINI_BRIDGE_MESSAGE]\ncorrelationId: corr-hook-1\nhello',
+      },
+      { leaseStore, hooksMetaPath, auditPath }
+    );
+    assert.equal(leaseStore.getActiveLease({ conversationId: convId })?.correlationId, 'corr-hook-1');
+
+    // 6. Mode 2 (active untrusted lease): hard denies dangerous tools & subagent rootConversationId inheritance
+    for (const badCall of [
+      { name: 'run_command', args: { CommandLine: 'whoami' } },
+      { name: 'write_file', args: { Path: path.join(allowedDir, 'x.txt'), Content: 'hi' } },
+      { name: 'edit_file', args: { Path: path.join(allowedDir, 'readme.txt') } },
+      { name: 'run_workflow', args: { Script: 'print(1)' } },
+      { name: 'swarm', args: { action: 'add', name: 'x' } },
+      { name: 'send_message', args: { Recipient: 'a', Message: 'b' } },
+      { name: 'define_subagent', args: { Name: 'w', EnableWriteTools: true } },
+      { name: 'invoke_subagent', args: { TypeName: 'self', Role: 'x', Prompt: 'y' } },
+      { name: 'call_mcp_tool', args: { ServerName: 'tri-agent-hub', ToolName: 'agent_run', Arguments: {} } },
+      { name: 'call_mcp_tool', args: { ServerName: 'tri-agent-hub', ToolName: 'daemon_stop', Arguments: {} } },
+      { name: 'call_mcp_tool', args: { ServerName: 'other-mcp', ToolName: 'hub_reply', Arguments: {} } },
+    ]) {
+      const r = hookRunner.evaluatePreToolUse(
+        { conversationId: 'child-subagent-99', rootConversationId: convId, toolCall: badCall },
+        { leaseStore, auditPath }
+      );
+      assert.equal(r.decision, 'deny', `Expected deny for ${badCall.name}`);
+    }
+
+    // 7. Allowed housekeeping + exact call_mcp_tool allowlist
+    assert.equal(
+      hookRunner.evaluatePreToolUse(
+        { conversationId: convId, toolCall: { name: 'update_focus', args: { focus: 'Reading' } } },
+        { leaseStore, auditPath }
+      ).decision,
+      'allow'
+    );
+    for (const okTool of ['hub_reply', 'hub_status', 'thread_read']) {
+      assert.equal(
+        hookRunner.evaluatePreToolUse(
+          {
+            conversationId: convId,
+            toolCall: { name: 'call_mcp_tool', args: { ServerName: 'tri-agent-hub', ToolName: okTool, Arguments: {} } },
+          },
+          { leaseStore, auditPath }
+        ).decision,
+        'allow'
+      );
+    }
+
+    // 8. Canonicalized Windows path jail + secret denylist + protected repo guard
+    assert.equal(
+      hookRunner.evaluatePreToolUse(
+        { conversationId: convId, toolCall: { name: 'read_file', args: { Path: path.join(allowedDir, 'readme.txt') } } },
+        { leaseStore, auditPath }
+      ).decision,
+      'allow'
+    );
+    for (const blockedPath of [
+      path.join(allowedDir, '.env'),
+      path.join(allowedDir, '.git', 'config'),
+      path.join(allowedDir, 'cookies-export.json'),
+      path.join(allowedDir, 'private.pem'),
+      path.join(allowedDir, '..', 'outside-ws', 'secret.txt'),
+      `\\\\?\\${path.join(outsideDir, 'secret.txt')}`,
+      '\\\\evil-server\\share\\file.txt',
+      path.join(REPO, 'package.json'),
+    ]) {
+      const r = hookRunner.evaluatePreToolUse(
+        { conversationId: convId, toolCall: { name: 'read_file', args: { Path: blockedPath } } },
+        { leaseStore, auditPath }
+      );
+      assert.equal(r.decision, 'deny', `Expected deny for blocked path ${blockedPath}`);
+    }
+
+    // 9. Stop hook: ignores child subagent & non-fullyIdle, clears on fullyIdle:true + captures transcript fallback
+    const transcriptFile = path.join(hookDataDir, 'transcript_full.jsonl');
+    fs.writeFileSync(
+      transcriptFile,
+      `${JSON.stringify({ role: 'assistant', text: 'Fallback reply from transcript' })}\n`,
+      'utf8'
+    );
+    hookRunner.evaluateStop(
+      { conversationId: 'child-1', rootConversationId: convId, fullyIdle: true, transcriptPath: transcriptFile },
+      { leaseStore, fallbackPath, auditPath }
+    );
+    assert.ok(leaseStore.getActiveLease({ conversationId: convId }), 'child stop must not clear root lease');
+
+    hookRunner.evaluateStop(
+      { conversationId: convId, rootConversationId: convId, fullyIdle: false, transcriptPath: transcriptFile },
+      { leaseStore, fallbackPath, auditPath }
+    );
+    assert.ok(leaseStore.getActiveLease({ conversationId: convId }), 'fullyIdle:false must not clear lease');
+
+    hookRunner.evaluateStop(
+      { conversationId: convId, rootConversationId: convId, fullyIdle: true, transcriptPath: transcriptFile },
+      { leaseStore, fallbackPath, auditPath }
+    );
+    assert.equal(leaseStore.getActiveLease({ conversationId: convId }), null);
+    const fb = JSON.parse(fs.readFileSync(fallbackPath, 'utf8'));
+    assert.equal(fb.items.length, 1);
+    assert.equal(fb.items[0].text, 'Fallback reply from transcript');
+
+    // 10. Real space-free hook-runner.cmd install + exact cmd.exe /c <500ms self-test (BUG-013)
+    const cmdPath = path.join(hookDataDir, 'bin', 'hook-runner.cmd');
+    const installed = installer.installHookRunnerWrapper({ cmdPath, hooksMetaPath });
+    assert.equal(installed.ok, true);
+    assert.equal(/\s/.test(installed.cmdPath), false);
+    const selfTest = installer.runHookRunnerSelfTest({
+      cmdPath: installed.cmdPath,
+      dataDir: hookDataDir,
+      maxLatencyMs: 500,
+    });
+    assert.equal(selfTest.ok, true, `cmd.exe /c hook self-test failed: ${JSON.stringify(selfTest)}`);
+    assert.equal(selfTest.checks.ownerAllowed, true);
+    assert.equal(selfTest.checks.untrustedDenied, true);
+    assert.equal(selfTest.checks.malformedFailClosed, true);
+  } finally {
+    fs.rmSync(hookDataDir, { recursive: true, force: true });
+  }
+});
+
+test('Stage 2: bridge-relay staged-disabled guard, agentapi args/env hygiene, named-pipe SUPERSEDE, and parent watchdog', async () => {
+  const relayMod = await import('../src/sidecar/bridge-relay.mjs');
+  const { BridgeWalStore, writeHooksMeta } = await import('../src/hub/wal.mjs');
+
+  // 1. Staged-disabled invariant: plugin.json disabled:true, sidecar.json snake_case & never auto-enabled, zero internal LS RPCs
+  const pluginJson = JSON.parse(fs.readFileSync(path.join(REPO, 'plugin/tri-agent-hub/plugin.json'), 'utf8'));
+  assert.equal(pluginJson.disabled, true, 'staged plugin must declare disabled: true');
+  const sidecarJson = JSON.parse(
+    fs.readFileSync(path.join(REPO, 'plugin/tri-agent-hub/sidecars/bridge-relay/sidecar.json'), 'utf8')
+  );
+  assert.equal(sidecarJson.restart_policy, 'always');
+  assert.equal(sidecarJson.enabled, undefined, 'sidecar.json must never self-enable');
+  for (const rel of ['src/sidecar/bridge-relay.mjs', 'src/hooks/hook-runner.mjs', 'src/hooks/installer.mjs', 'src/gemini/watcher.mjs']) {
+    const src = fs.readFileSync(path.join(REPO, rel), 'utf8');
+    assert.equal(src.includes('ManageSidecar'), false, `${rel} must never invoke ManageSidecar`);
+    assert.equal(src.includes('JetboxWriteState'), false, `${rel} must never invoke JetboxWriteState`);
+    assert.equal(src.includes('SendAgentMessage'), false, `${rel} must never invoke internal LS RPC SendAgentMessage`);
+  }
+
+  // 2. agentapi args & env scrubbing (NO --as-user, proxies scrubbed, cross-project session vars unset)
+  const args = relayMod.buildAgentApiSendArgs({
+    conversationId: 'conv-target-1',
+    content: 'Line 1\nLine 2',
+    title: 'Inbound Test',
+  });
+  assert.equal(args.includes('--as-user'), false);
+  assert.equal(args[0], 'agentapi');
+  assert.equal(args[1], 'send-message');
+  assert.equal(args[args.length - 2], 'conv-target-1');
+  assert.equal(args[args.length - 1], 'Line 1\nLine 2');
+
+  const env = relayMod.buildAgentApiEnv({
+    baseEnv: {
+      http_proxy: 'http://127.0.0.1:8888',
+      HTTPS_PROXY: 'http://127.0.0.1:8888',
+      ANTIGRAVITY_CONVERSATION_ID: 'caller-conv',
+      ANTIGRAVITY_SOURCE_METADATA: 'meta',
+      ANTIGRAVITY_TRAJECTORY_ID: 'traj',
+    },
+    projectId: 'proj-target-9',
+  });
+  assert.equal(env.http_proxy, undefined);
+  assert.equal(env.HTTPS_PROXY, undefined);
+  assert.equal(env.ANTIGRAVITY_CONVERSATION_ID, undefined);
+  assert.equal(env.ANTIGRAVITY_SOURCE_METADATA, undefined);
+  assert.equal(env.ANTIGRAVITY_TRAJECTORY_ID, undefined);
+  assert.equal(env.ANTIGRAVITY_PROJECT_ID, 'proj-target-9');
+  assert.ok(env.NO_PROXY.includes('127.0.0.1'));
+
+  // 3. Named-pipe SUPERSEDE handoff + parent watchdog
+  const pipeName = process.platform === 'win32'
+    ? `\\\\.\\pipe\\tri-agent-relay-test-${process.pid}-${Date.now()}`
+    : path.join(tmpDataDir, `relay-${Date.now()}.sock`);
+  const wal = new BridgeWalStore({ filePath: path.join(tmpDataDir, 'state', 'relay-wal.json') });
+  const hooksMetaPath = path.join(tmpDataDir, 'state', 'relay-hooks-meta.json');
+  const auditPath = path.join(tmpDataDir, 'logs', 'relay-audit.jsonl');
+  writeHooksMeta({ hooksInstalledAt: '2026-12-26T12:00:00.000Z' }, hooksMetaPath);
+
+  const relayA = new relayMod.BridgeRelay({
+    pipeName,
+    flushMs: 0,
+    wal,
+    hooksMetaPath,
+    auditPath,
+  });
+  const relayB = new relayMod.BridgeRelay({
+    pipeName,
+    flushMs: 0,
+    wal,
+    hooksMetaPath,
+    auditPath,
+    agentApiExe: process.execPath,
+    selfTestImpl: () => ({ ok: true }),
+    spawnImpl: (_exe, spawnArgs, spawnOpts) => {
+      assert.equal(spawnOpts.shell, false);
+      assert.equal(spawnArgs.includes('--as-user'), false);
+      return { status: 0, stdout: 'sent ok', stderr: '' };
+    },
+  });
+
+  try {
+    await relayA.start();
+    const pingA = await relayMod.sendPipeCommand(pipeName, { type: 'PING' });
+    assert.equal(pingA.ok, true);
+
+    const startB = await relayB.start();
+    assert.equal(startB.supersededPrevious, true);
+    assert.equal(relayA.running, false);
+    assert.ok(String(relayA.stats.stopReason).startsWith('superseded_by_'));
+
+    const pingB = await relayMod.sendPipeCommand(pipeName, { type: 'PING' });
+    assert.equal(pingB.ok, true);
+
+    // Pre-dispatch EDGE-010 gate rejects pre-hook conversation; valid entry dispatches cleanly
+    const eOld = wal.enqueue({
+      correlationId: 'corr-relay-old',
+      threadId: 't1',
+      anchorId: 'a1',
+      conversationId: 'c-old',
+      hopCount: 1,
+      maxHops: 6,
+      body: 'hi',
+      wakeMessage: 'wake old',
+    }).entry;
+    const blocked = await relayB.dispatchEntry(eOld, { conversationCreateTime: '2026-12-20T00:00:00.000Z' });
+    assert.equal(blocked.ok, false);
+    assert.equal(blocked.code, 'CONVERSATION_PREDATES_HOOKS');
+
+    const eGood = wal.enqueue({
+      correlationId: 'corr-relay-good',
+      threadId: 't1',
+      anchorId: 'a2',
+      conversationId: 'c-good',
+      projectId: 'p-good',
+      hopCount: 1,
+      maxHops: 6,
+      body: 'hi',
+      wakeMessage: 'wake good',
+    }).entry;
+    const sent = await relayB.dispatchEntry(eGood, { conversationCreateTime: '2026-12-26T14:00:00.000Z' });
+    assert.equal(sent.ok, true);
+    assert.equal(wal.getById(eGood.id).state, 'dispatched');
+    assert.equal(wal.getById(eGood.id).deliveryInDoubt, false);
+  } finally {
+    await relayA.stop('test_cleanup');
+    await relayB.stop('test_cleanup');
+  }
+
+  // 4. Parent LS watchdog triggers clean exit when parentPid is dead
+  const watchdogPipe = process.platform === 'win32'
+    ? `\\\\.\\pipe\\tri-agent-relay-wd-${process.pid}-${Date.now()}`
+    : path.join(tmpDataDir, `relay-wd-${Date.now()}.sock`);
+  let exitedReason = null;
+  const relayWd = new relayMod.BridgeRelay({
+    pipeName: watchdogPipe,
+    parentPid: 99999999,
+    watchdogMs: 50,
+    flushMs: 0,
+    wal,
+    hooksMetaPath,
+    auditPath,
+    onExit: (r) => { exitedReason = r; },
+  });
+  await relayWd.start();
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(exitedReason, 'parent_ls_exited');
+  assert.equal(relayWd.running, false);
+});
+
+test('Stage 2: MCP stdio exposes 13 tools (hub_reply + daemon_stop), verifies extra._meta lease ownership, /v1/audit, and 6-step daemon_stop', async () => {
+  const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
+  const { StdioClientTransport } = await import('@modelcontextprotocol/sdk/client/stdio.js');
+
+  const stage2DataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tri-hub-s2-mcp-'));
+  const hubPort = String(47850 + Math.floor(Math.random() * 500));
+  const env = {
+    ...process.env,
+    TRI_AGENT_DATA_DIR: stage2DataDir,
+    TRI_AGENT_HUB_PORT: hubPort,
+    TRI_AGENT_IDLE_SHUTDOWN_MS: '0',
+    GEMINI_CDP_PORT: '19344',
+  };
+
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [path.join(REPO, 'bin/mcp-shim.mjs'), '--caller=stage2-test'],
+    env,
+    stderr: 'pipe',
+  });
+  const client = new Client({ name: 'stage2-mcp-test', version: '0.2.0' });
+
+  try {
+    await client.connect(transport);
+    const listed = await client.listTools();
+    const names = listed.tools.map((t) => t.name);
+    assert.equal(names.length, 13, `Expected 13 MCP tools, got ${names.length}: ${names.join(', ')}`);
+    assert.ok(names.includes('hub_reply'));
+    assert.ok(names.includes('daemon_stop'));
+
+    // Warm up hub via hub_status and confirm chrome default + watcher + codeStaleness
+    const statusRes = await client.callTool({ name: 'hub_status', arguments: {} });
+    const statusJson = JSON.parse(statusRes.content[0].text);
+    assert.equal(statusJson.ok, true);
+    assert.equal(statusJson.config.geminiBrowser, 'chrome');
+    assert.equal(statusJson.watcher.running, false);
+    assert.equal(statusJson.codeStaleness.stale, false);
+
+    // Seed & arm an active inbound lease for conv-s2-owner
+    const token = fs.readFileSync(path.join(stage2DataDir, 'run', 'hub.token'), 'utf8').trim();
+    const info = JSON.parse(fs.readFileSync(path.join(stage2DataDir, 'run', 'hub.json'), 'utf8'));
+    const baseUrl = `http://127.0.0.1:${info.port}`;
+    const authHeaders = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    };
+
+    const pendRes = await fetch(`${baseUrl}/v1/lease/inbound/pending`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        conversationId: 'conv-s2-owner',
+        correlationId: 'corr-s2-mcp-1',
+        threadId: '819ad4b8408fa813',
+        hopCount: 1,
+        maxHops: 6,
+      }),
+    });
+    assert.equal(pendRes.status, 200);
+    const armRes = await fetch(`${baseUrl}/v1/lease/inbound/arm`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ conversationId: 'conv-s2-owner', correlationId: 'corr-s2-mcp-1' }),
+    });
+    assert.equal(armRes.status, 200);
+
+    // Call hub_reply via MCP with WRONG correlationId in same conversation -> 403 LEASE_CORRELATION_MISMATCH
+    const badReply = await client.callTool({
+      name: 'hub_reply',
+      arguments: { correlationId: 'corr-spoofed', message: 'spoof', dryRun: true },
+      _meta: { 'antigravity.google/conversation_id': 'conv-s2-owner' },
+    });
+    assert.equal(badReply.isError, true);
+    assert.ok(badReply.content[0].text.includes('LEASE_CORRELATION_MISMATCH'));
+
+    // Call hub_reply via MCP with matching _meta conversation_id & correlationId (dryRun) -> ok:true
+    const goodReply = await client.callTool({
+      name: 'hub_reply',
+      arguments: { correlationId: 'corr-s2-mcp-1', message: 'Stage 2 reply ok', dryRun: true },
+      _meta: { 'antigravity.google/conversation_id': 'conv-s2-owner' },
+    });
+    assert.equal(goodReply.isError, false);
+    const replyData = JSON.parse(goodReply.content[0].text);
+    assert.equal(replyData.ok, true);
+    assert.equal(replyData.threadId, '819ad4b8408fa813');
+    assert.equal(replyData.conversationId, 'conv-s2-owner');
+
+    // Verify /v1/audit returns recorded events
+    const auditResp = await fetch(`${baseUrl}/v1/audit?correlationId=corr-s2-mcp-1`, { headers: authHeaders });
+    const auditJson = await auditResp.json();
+    assert.equal(auditJson.ok, true);
+    assert.ok(auditJson.events.some((e) => e.type === 'hub_reply_dry_run'));
+
+    // Call daemon_stop via MCP -> 6-step teardown response & hub daemon exits cleanly
+    const stopRes = await client.callTool({
+      name: 'daemon_stop',
+      arguments: { stopBrowser: false },
+    });
+    assert.equal(stopRes.isError, false);
+    const stopJson = JSON.parse(stopRes.content[0].text);
+    assert.equal(stopJson.ok, true);
+    assert.equal(stopJson.shuttingDown, true);
+    assert.equal(stopJson.teardown.watcherStopped, true);
+
+    await new Promise((r) => setTimeout(r, 250));
+    assert.equal(fs.existsSync(path.join(stage2DataDir, 'run', 'hub.json')), false);
+  } finally {
+    await client.close().catch(() => {});
+    fs.rmSync(stage2DataDir, { recursive: true, force: true });
+  }
 });

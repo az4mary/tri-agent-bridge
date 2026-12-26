@@ -28,7 +28,7 @@ export function normalizeBrowserEngine(value) {
   const raw = String(value || '').trim().toLowerCase();
   if (raw === 'chrome' || raw === 'google-chrome' || raw === 'google chrome') return 'chrome';
   if (raw === 'brave' || raw === 'brave-browser') return 'brave';
-  if (!raw) return 'brave';
+  if (!raw) return 'chrome';
   throw new Error(`Unsupported Gemini browser engine "${value}". Use "chrome" or "brave".`);
 }
 
@@ -37,7 +37,7 @@ export function getBrowserEngine(override = null) {
   if (process.env.GEMINI_BROWSER) return normalizeBrowserEngine(process.env.GEMINI_BROWSER);
   const configured = readConfiguredBrowserEngine();
   if (configured) return normalizeBrowserEngine(configured);
-  return 'brave';
+  return 'chrome';
 }
 
 export function getBrowserDisplayName(engine = getBrowserEngine()) {

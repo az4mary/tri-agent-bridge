@@ -183,7 +183,7 @@ async function main() {
     const res = await runDoctor({ headless, screenshot: !!flags.screenshot, browser, disableQuic });
     output(res, asJson, (r) => {
       console.log(`Authenticated: ${r.authenticated}`);
-      console.log(`Browser: ${r.daemon.browserVersion} (${r.daemon.engine || 'brave'}, port ${r.daemon.port}, headless=${r.daemon.headless}, disableQuic=${r.daemon.disableQuic})`);
+      console.log(`Browser: ${r.daemon.browserVersion} (${r.daemon.engine || getBrowserEngine()}, port ${r.daemon.port}, headless=${r.daemon.headless}, disableQuic=${r.daemon.disableQuic})`);
       console.log(`Active model: ${r.activeModel || '(unknown)'}`);
       console.log(`Available models: ${r.modelOptions.join(' | ') || '(none detected)'}`);
       console.log(`DOM counts: ${JSON.stringify(r.probe.counts)}`);

@@ -2,16 +2,25 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import { ensureHubDirs, getHubConfigPath, getHubTokenPath, readJsonSafe, writeJsonAtomic } from './paths.mjs';
 
-const DEFAULT_CONFIG = {
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+
+export const DEFAULT_CONFIG = {
   preferredPort: 47821,
+  geminiBrowser: 'chrome',
+  geminiDisableQuic: true,
   allowWriteRoots: [
     path.join(os.homedir(), '.gemini', 'antigravity', 'scratch'),
   ],
   maxHops: 2,
+  maxBridgeHops: 6,
   allowTransitiveWrite: false,
+  idleAutoShutdownMs: 30 * 60 * 1000,
+  inboundRoutes: [],
+  protectedRepoRoots: [REPO_ROOT],
 };
 
 export function loadHubConfig() {
@@ -22,12 +31,74 @@ export function loadHubConfig() {
     writeJsonAtomic(configPath, DEFAULT_CONFIG);
     return { ...DEFAULT_CONFIG };
   }
-  return {
+  const merged = {
     ...DEFAULT_CONFIG,
     ...existing,
+    geminiBrowser: typeof existing.geminiBrowser === 'string' && existing.geminiBrowser.trim()
+      ? existing.geminiBrowser.trim().toLowerCase()
+      : DEFAULT_CONFIG.geminiBrowser,
+    geminiDisableQuic: typeof existing.geminiDisableQuic === 'boolean'
+      ? existing.geminiDisableQuic
+      : DEFAULT_CONFIG.geminiDisableQuic,
     allowWriteRoots: Array.isArray(existing.allowWriteRoots)
       ? existing.allowWriteRoots
       : DEFAULT_CONFIG.allowWriteRoots,
+    inboundRoutes: Array.isArray(existing.inboundRoutes)
+      ? existing.inboundRoutes
+      : DEFAULT_CONFIG.inboundRoutes,
+    protectedRepoRoots: Array.isArray(existing.protectedRepoRoots)
+      ? existing.protectedRepoRoots
+      : DEFAULT_CONFIG.protectedRepoRoots,
+  };
+  return merged;
+}
+
+export function saveHubConfig(nextConfig) {
+  ensureHubDirs();
+  const configPath = getHubConfigPath();
+  const merged = {
+    ...DEFAULT_CONFIG,
+    ...nextConfig,
+  };
+  writeJsonAtomic(configPath, merged);
+  return merged;
+}
+
+export function resolveInboundRoute(config, threadId, requestedConversationId = null) {
+  const routes = Array.isArray(config?.inboundRoutes) ? config.inboundRoutes : [];
+  const normalizedThread = String(threadId || '').trim();
+  if (!normalizedThread) return null;
+  const route = routes.find((entry) => entry && entry.enabled !== false && String(entry.threadId || '').trim() === normalizedThread);
+  if (!route) return null;
+  const routeConvId = String(route.conversationId || '').trim();
+  const requested = String(requestedConversationId || '').trim();
+  if (requested && routeConvId && requested !== routeConvId) {
+    return {
+      allowed: false,
+      code: 'TARGET_CONVERSATION_MISMATCH',
+      reason: `Envelope targetConversationId "${requested}" does not match allowlisted route conversationId "${routeConvId}" for thread "${normalizedThread}".`,
+      route,
+    };
+  }
+  const conversationId = routeConvId || requested;
+  if (!conversationId) {
+    return {
+      allowed: false,
+      code: 'MISSING_TARGET_CONVERSATION',
+      reason: `Allowlisted route for thread "${normalizedThread}" has no target conversationId.`,
+      route,
+    };
+  }
+  return {
+    allowed: true,
+    route: {
+      threadId: normalizedThread,
+      conversationId,
+      projectId: route.projectId ? String(route.projectId).trim() : null,
+      allowWrite: false, // Phase 1 hard-enforced read-only boundary
+      allowedReadRoots: Array.isArray(route.allowedReadRoots) ? route.allowedReadRoots.map((r) => path.resolve(r)) : [],
+      label: route.label || normalizedThread,
+    },
   };
 }
 

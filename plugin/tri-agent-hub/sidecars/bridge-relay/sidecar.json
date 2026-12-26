@@ -1,0 +1,9 @@
+{
+  "command": "node",
+  "args": [
+    "E:\\PROJECTS\\GITHUB\\az4mary\\tri-agent-bridge\\src\\sidecar\\bridge-relay.mjs"
+  ],
+  "restart_policy": "always",
+  "display_name": "Tri-Agent Bridge Relay",
+  "description": "Thin local sidecar relaying queued Gemini Web inbound messages into allowlisted Antigravity conversations via supported agentapi CLI (staged disabled until Owner explicitly enables)."
+}

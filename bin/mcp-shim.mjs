@@ -308,6 +308,61 @@ server.tool(
   }
 );
 
+server.tool(
+  'hub_reply',
+  'Reply back to the originating Gemini Web thread for an inbound bridged message using its exact correlationId (reads caller conversation identity from Antigravity MCP _meta).',
+  {
+    correlationId: z.string().min(1),
+    message: z.string().min(1),
+    threadId: z.string().optional(),
+    model: z.string().optional(),
+    thinkingLevel: z.enum(['low', 'medium', 'high', 'xhigh']).optional(),
+    dryRun: z.boolean().optional().default(false),
+  },
+  async (args, extra) => {
+    try {
+      const meta = extra?._meta || {};
+      const conversationId = meta['antigravity.google/conversation_id'] || null;
+      const rootConversationId = meta['antigravity.google/root_conversation_id'] || conversationId;
+      const data = await hubRequest('/v1/reply', {
+        method: 'POST',
+        caller,
+        body: {
+          ...args,
+          conversationId,
+          rootConversationId,
+        },
+        timeoutMs: 120000,
+      });
+      return asToolResult(data);
+    } catch (err) {
+      return asToolResult({ error: err.message, code: err.code || 'ERROR' }, true);
+    }
+  }
+);
+
+server.tool(
+  'daemon_stop',
+  'Execute clean 6-step teardown: stop Gemini inbound watcher, cancel active jobs/brokers, close CDP pages and Chromium daemon (unlock + prune stale sessions), and shut down tri-agent-hubd.',
+  {
+    stopBrowser: z.boolean().optional().default(true),
+    engine: z.enum(['chrome', 'brave']).optional(),
+  },
+  async ({ stopBrowser, engine }) => {
+    try {
+      const data = await hubRequest('/v1/daemon/stop', {
+        method: 'POST',
+        caller,
+        body: { stopBrowser, engine },
+        timeoutMs: 30000,
+      });
+      return asToolResult(data);
+    } catch (err) {
+      return asToolResult({ error: err.message, code: err.code || 'ERROR' }, true);
+    }
+  }
+);
+
 let heartbeatTimer = null;
 if (process.env.ANTIGRAVITY_LS_ADDRESS && process.env.ANTIGRAVITY_CSRF_TOKEN) {
   pushAntigravityLeaseIfAvailable().catch(() => {});
