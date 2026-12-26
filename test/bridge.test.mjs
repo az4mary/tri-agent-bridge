@@ -1396,4 +1396,322 @@ test('static checks match Independent-Audit-Patch fixes', () => {
 
   const clientSrc = fs.readFileSync(path.join(REPO, 'src/hub/client.mjs'), 'utf8');
   assert.ok(clientSrc.includes('spawnDetachedProcess'));
+  assert.ok(clientSrc.includes('scrubLoopbackProxyEnv'));
+});
+
+test('Stage 1: detached-spawn proxy scrubbing strips HTTP/HTTPS/ALL_PROXY and enforces loopback NO_PROXY', async () => {
+  const { buildCleanLocalEnv, scrubLoopbackProxyEnv } = await import('../src/shared/detached-spawn.mjs');
+  const dirty = {
+    PATH: 'C:\\Windows\\System32',
+    http_proxy: 'http://127.0.0.1:8888',
+    HTTP_PROXY: 'http://127.0.0.1:8888',
+    https_proxy: 'http://127.0.0.1:8888',
+    HTTPS_PROXY: 'http://127.0.0.1:8888',
+    all_proxy: 'socks5://127.0.0.1:9999',
+    ALL_PROXY: 'socks5://127.0.0.1:9999',
+    NO_PROXY: 'example.internal',
+  };
+  const clean = buildCleanLocalEnv(dirty);
+  assert.equal(clean.http_proxy, undefined);
+  assert.equal(clean.HTTP_PROXY, undefined);
+  assert.equal(clean.https_proxy, undefined);
+  assert.equal(clean.HTTPS_PROXY, undefined);
+  assert.equal(clean.all_proxy, undefined);
+  assert.equal(clean.ALL_PROXY, undefined);
+  assert.ok(clean.NO_PROXY.includes('127.0.0.1'));
+  assert.ok(clean.NO_PROXY.includes('localhost'));
+  assert.ok(clean.NO_PROXY.includes('example.internal'));
+  assert.equal(clean.no_proxy, clean.NO_PROXY);
+
+  // Original object untouched by buildCleanLocalEnv, scrubbed in place by scrubLoopbackProxyEnv
+  assert.equal(dirty.http_proxy, 'http://127.0.0.1:8888');
+  scrubLoopbackProxyEnv(dirty);
+  assert.equal(dirty.http_proxy, undefined);
+  assert.equal(dirty.ALL_PROXY, undefined);
+  assert.ok(dirty.NO_PROXY.includes('127.0.0.1'));
+});
+
+test('Stage 1: paths.mjs engine isolation separates chrome and brave profiles, ports, locks, and cooldowns', async () => {
+  const pathsMod = await import('../src/gemini/paths.mjs');
+  const prevBrowser = process.env.GEMINI_BROWSER;
+  const prevPort = process.env.GEMINI_CDP_PORT;
+  const prevProfile = process.env.GEMINI_PROFILE_DIR;
+  try {
+    delete process.env.GEMINI_BROWSER;
+    delete process.env.GEMINI_CDP_PORT;
+    delete process.env.GEMINI_PROFILE_DIR;
+
+    assert.equal(pathsMod.getBrowserEngine(), 'brave');
+    assert.equal(pathsMod.getBrowserEngine('chrome'), 'chrome');
+    assert.equal(pathsMod.getDefaultCdpPort('brave'), 9333);
+    assert.equal(pathsMod.getDefaultCdpPort('chrome'), 9334);
+    assert.ok(pathsMod.getProfileDir('chrome').endsWith('chrome-gemini-profile'));
+    assert.ok(pathsMod.getProfileDir('brave').endsWith('brave-gemini-profile'));
+    assert.ok(pathsMod.getDaemonStatePath('chrome').endsWith('chrome-cdp.json'));
+    assert.ok(pathsMod.getDaemonStatePath('brave').endsWith('brave-cdp.json'));
+    assert.ok(pathsMod.getLockFilePath('chrome').endsWith('chrome-browser.lock'));
+    assert.ok(pathsMod.getLockFilePath('brave').endsWith('gemini-browser.lock'));
+    assert.ok(pathsMod.getCooldownStatePath('chrome').endsWith('chrome-cooldown.json'));
+    assert.throws(() => pathsMod.normalizeBrowserEngine('safari'), /Unsupported Gemini browser engine/);
+  } finally {
+    if (prevBrowser !== undefined) process.env.GEMINI_BROWSER = prevBrowser;
+    else delete process.env.GEMINI_BROWSER;
+    if (prevPort !== undefined) process.env.GEMINI_CDP_PORT = prevPort;
+    else delete process.env.GEMINI_CDP_PORT;
+    if (prevProfile !== undefined) process.env.GEMINI_PROFILE_DIR = prevProfile;
+    else delete process.env.GEMINI_PROFILE_DIR;
+  }
+});
+
+test('Stage 1: store.tryBrowserLock is non-blocking, engine-isolated, and recovers stale locks', async () => {
+  const storeMod = await import('../src/gemini/store.mjs');
+  const pathsMod = await import('../src/gemini/paths.mjs');
+
+  assert.equal(storeMod.isBrowserLockHeld({ engine: 'chrome' }).locked, false);
+
+  let innerBusy = null;
+  let otherEngineResult = null;
+  const outer = await storeMod.tryBrowserLock(
+    async () => {
+      assert.equal(storeMod.isBrowserLockHeld({ engine: 'chrome' }).locked, true);
+      // Same engine fails fast without waiting
+      innerBusy = await storeMod.tryBrowserLock(async () => 'should-not-run', { engine: 'chrome' });
+      // Separate engine lock does not collide
+      otherEngineResult = await storeMod.tryBrowserLock(async () => 'brave-ok', { engine: 'brave' });
+      return 'chrome-ok';
+    },
+    { engine: 'chrome' }
+  );
+
+  assert.equal(outer.acquired, true);
+  assert.equal(outer.result, 'chrome-ok');
+  assert.equal(innerBusy.acquired, false);
+  assert.equal(innerBusy.heldByPid, process.pid);
+  assert.equal(otherEngineResult.acquired, true);
+  assert.equal(otherEngineResult.result, 'brave-ok');
+  assert.equal(storeMod.isBrowserLockHeld({ engine: 'chrome' }).locked, false);
+
+  // Stale dead PID lock is recovered automatically
+  const chromeLock = pathsMod.getLockFilePath('chrome');
+  fs.writeFileSync(
+    chromeLock,
+    JSON.stringify({ pid: 99999999, ownerId: 'dead-owner', acquiredAt: new Date().toISOString() }),
+    'utf8'
+  );
+  const recovered = await storeMod.tryBrowserLock(async () => 'recovered-ok', { engine: 'chrome' });
+  assert.equal(recovered.acquired, true);
+  assert.equal(recovered.result, 'recovered-ok');
+});
+
+test('Stage 1: browser port-ownership parser enforces exact LISTENING token match and fails closed on foreign PID', () => {
+  const sampleNetstat = [
+    'Active Connections',
+    '  Proto  Local Address          Foreign Address        State           PID',
+    '  TCP    127.0.0.1:93340        0.0.0.0:0              LISTENING       7777',
+    '  TCP    127.0.0.1:9334         127.0.0.1:54120        ESTABLISHED     8888',
+    '  TCP    127.0.0.1:9334         0.0.0.0:0              LISTENING       4321',
+    '  TCP    [::1]:9335             [::]:0                 LISTENING       5555',
+  ].join('\r\n');
+
+  const hit = browserMod.parseNetstatListeningPid(sampleNetstat, 9334);
+  assert.equal(hit.owned, true);
+  assert.equal(hit.pid, 4321);
+  assert.equal(hit.address, '127.0.0.1:9334');
+
+  // Must never substring-match 9334 against 93340 when 9334 is absent
+  const noFalseMatch = browserMod.parseNetstatListeningPid(
+    '  TCP    127.0.0.1:93340        0.0.0.0:0              LISTENING       7777',
+    9334
+  );
+  assert.equal(noFalseMatch.owned, false);
+  assert.equal(noFalseMatch.pid, null);
+
+  const ipv6Hit = browserMod.parseNetstatListeningPid(sampleNetstat, 9335);
+  assert.equal(ipv6Hit.owned, true);
+  assert.equal(ipv6Hit.pid, 5555);
+
+  const ownOk = browserMod.verifyPortOwnership(9334, [4321], {
+    getListeningPidFn: () => ({ supported: true, owned: true, pid: 4321, address: '127.0.0.1:9334' }),
+    isPidAliveFn: () => true,
+  });
+  assert.equal(ownOk.ok, true);
+  assert.equal(ownOk.listeningPid, 4321);
+
+  const foreignBlocked = browserMod.verifyPortOwnership(9334, [1111], {
+    getListeningPidFn: () => ({ supported: true, owned: true, pid: 4321, address: '127.0.0.1:9334' }),
+    isPidAliveFn: () => true,
+  });
+  assert.equal(foreignBlocked.ok, false);
+  assert.equal(foreignBlocked.code, 'port_owned_by_foreign_process');
+  assert.equal(foreignBlocked.listeningPid, 4321);
+});
+
+test('Stage 1: browser Client Hints engine brand, lifecycle guards, disable-quic, and Chrome privacy check', async () => {
+  const headlessInfo = {
+    Browser: 'HeadlessChrome/159.0.8154.113',
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/159.0.8154.113 Safari/537.36',
+  };
+  const chromeHint = browserMod.buildHeadlessUserAgentOverride(headlessInfo, { engine: 'chrome' });
+  assert.ok(chromeHint.userAgentMetadata.brands.some((b) => b.brand === 'Google Chrome' && b.version === '159'));
+  assert.equal(chromeHint.userAgentMetadata.brands.some((b) => b.brand === 'Brave'), false);
+
+  const braveHint = browserMod.buildHeadlessUserAgentOverride(headlessInfo, { engine: 'brave' });
+  assert.ok(braveHint.userAgentMetadata.brands.some((b) => b.brand === 'Brave' && b.version === '159'));
+
+  // applyPageLifecycleGuards sends focus + active lifecycle and re-applies on main-frame framenavigated only
+  const cdpCalls = [];
+  const mainFrame = { id: 'main' };
+  const subFrame = { id: 'sub' };
+  const pageListeners = new Map();
+  const mockPage = {
+    isClosed: () => false,
+    mainFrame: () => mainFrame,
+    on(ev, fn) { pageListeners.set(ev, fn); },
+    off(ev) { pageListeners.delete(ev); },
+    once() {},
+  };
+  const mockCtx = {
+    pages: () => [mockPage],
+    on() {},
+    off() {},
+    async newCDPSession() {
+      return {
+        async send(method, params) {
+          cdpCalls.push({ method, params });
+        },
+      };
+    },
+  };
+  const guards = await browserMod.applyPageLifecycleGuards(mockCtx);
+  assert.equal(guards.applied, true);
+  assert.equal(cdpCalls.length, 2);
+  assert.equal(cdpCalls[0].method, 'Emulation.setFocusEmulationEnabled');
+  assert.equal(cdpCalls[1].method, 'Page.setWebLifecycleState');
+  assert.equal(cdpCalls[1].params.state, 'active');
+
+  // Subframe navigation ignored; main-frame navigation re-applies active state
+  pageListeners.get('framenavigated')(subFrame);
+  assert.equal(cdpCalls.length, 2);
+  pageListeners.get('framenavigated')(mainFrame);
+  assert.equal(cdpCalls.length, 3);
+  assert.equal(cdpCalls[2].method, 'Page.setWebLifecycleState');
+  guards.cleanup();
+  assert.equal(pageListeners.has('framenavigated'), false);
+
+  // resolveDisableQuic defaults true on chrome, false on brave, explicit overrides win
+  const prevQuic = process.env.GEMINI_DISABLE_QUIC;
+  try {
+    delete process.env.GEMINI_DISABLE_QUIC;
+    assert.equal(browserMod.resolveDisableQuic({ engine: 'chrome' }), true);
+    assert.equal(browserMod.resolveDisableQuic({ engine: 'brave' }), false);
+    assert.equal(browserMod.resolveDisableQuic({ engine: 'chrome', disableQuic: false }), false);
+    assert.equal(browserMod.resolveDisableQuic({ engine: 'brave', disableQuic: true }), true);
+  } finally {
+    if (prevQuic !== undefined) process.env.GEMINI_DISABLE_QUIC = prevQuic;
+    else delete process.env.GEMINI_DISABLE_QUIC;
+  }
+
+  // verifyChromePrivacySettings checks BOTH Local State and Default/Preferences
+  const fakeChrome = path.join(tmpDataDir, 'fake-chrome-privacy');
+  fs.mkdirSync(path.join(fakeChrome, 'Default'), { recursive: true });
+  fs.writeFileSync(
+    path.join(fakeChrome, 'Local State'),
+    JSON.stringify({ user_experience_metrics: { reporting_enabled: false } }),
+    'utf8'
+  );
+  fs.writeFileSync(
+    path.join(fakeChrome, 'Default', 'Preferences'),
+    JSON.stringify({
+      sync: { requested: false, has_setup_completed: false, keep_everything_synced: false },
+      safebrowsing: { enhanced: false, scout_reporting_enabled: false },
+      url_keyed_anonymized_data_collection: { enabled: false },
+      privacy_sandbox: { m1: { topics_enabled: false, fledge_enabled: false, ad_measurement_enabled: false } },
+      glic: { completed_fre: false, launcher_enabled: false },
+    }),
+    'utf8'
+  );
+  const cleanPrivacy = await browserMod.verifyChromePrivacySettings(fakeChrome, {
+    waitForUnlock: false,
+    isLockedFn: () => false,
+  });
+  assert.equal(cleanPrivacy.ok, true);
+  assert.equal(cleanPrivacy.checks.usageAndCrashReportingOff.pass, true);
+  assert.equal(cleanPrivacy.checks.adPrivacyOff.pass, true);
+
+  // Flipping reporting_enabled in Local State must fail the privacy check
+  fs.writeFileSync(
+    path.join(fakeChrome, 'Local State'),
+    JSON.stringify({ user_experience_metrics: { reporting_enabled: true } }),
+    'utf8'
+  );
+  const leakyPrivacy = await browserMod.verifyChromePrivacySettings(fakeChrome, {
+    waitForUnlock: false,
+    isLockedFn: () => false,
+  });
+  assert.equal(leakyPrivacy.ok, false);
+  assert.equal(leakyPrivacy.checks.usageAndCrashReportingOff.pass, false);
+
+  // Locked profile must fail closed without reading half-flushed JSON
+  const lockedPrivacy = await browserMod.verifyChromePrivacySettings(fakeChrome, {
+    waitForUnlock: false,
+    isLockedFn: () => true,
+  });
+  assert.equal(lockedPrivacy.ok, false);
+  assert.equal(lockedPrivacy.unlocked, false);
+});
+
+test('Stage 1: driver transient error regex, persisted /sorry/index cooldown, delivery policy, and attached-state checks', () => {
+  // Start-anchored <=220-char encountering-error regex
+  assert.ok(
+    driver.detectTransientGeminiError('I seem to be encountering an error. Can I try something else for you?')
+  );
+  assert.ok(
+    driver.detectTransientGeminiError('I seem to be encountering an error. Can I help you with something else instead?')
+  );
+  assert.equal(
+    driver.detectTransientGeminiError(
+      'Here is why Gemini says: I seem to be encountering an error. Can I try something else for you?'
+    ),
+    null
+  );
+
+  // Persisted 5-min /sorry/index cooldown (engine-scoped)
+  driver.clearBotChallengeCooldown({ engine: 'chrome' });
+  assert.equal(driver.readBotChallengeCooldown({ engine: 'chrome' }), null);
+  driver.recordBotChallengeCooldown({
+    engine: 'chrome',
+    url: 'https://www.google.com/sorry/index',
+    reason: 'test-sorry',
+    durationMs: 60000,
+  });
+  const active = driver.readBotChallengeCooldown({ engine: 'chrome' });
+  assert.ok(active && active.remainingMs > 0);
+  assert.equal(driver.readBotChallengeCooldown({ engine: 'brave' }), null, 'cooldown must be engine-scoped');
+  assert.throws(
+    () => driver.assertNoBotChallengeCooldown({ engine: 'chrome' }),
+    (err) => err.code === 'GEMINI_BOT_CHALLENGE' && err.retryable === false
+  );
+  driver.clearBotChallengeCooldown({ engine: 'chrome' });
+  assert.equal(driver.readBotChallengeCooldown({ engine: 'chrome' }), null);
+
+  // Delivery policy thresholds
+  assert.equal(driver.evaluatePromptDeliveryPolicy('hello').mode, 'inline');
+  assert.equal(driver.evaluatePromptDeliveryPolicy('a'.repeat(10000)).mode, 'inline-prefer');
+  const spilled = driver.evaluatePromptDeliveryPolicy('a'.repeat(15000));
+  assert.equal(spilled.mode, 'attach-txt');
+  assert.equal(spilled.extension, '.txt');
+  assert.equal(spilled.canInlineFallback, true);
+  assert.equal(driver.evaluatePromptDeliveryPolicy('a'.repeat(65000)).canInlineFallback, false);
+
+  // Verify zero remaining un-attached waitForSelector('user-query, model-response') calls in driver.mjs
+  const driverSrc = fs.readFileSync(path.join(REPO, 'src/gemini/driver.mjs'), 'utf8');
+  assert.equal(
+    driverSrc.includes("waitForSelector('user-query, model-response', { timeout:"),
+    false,
+    'all waitForSelector(user-query, model-response) calls must pass state: attached'
+  );
+  assert.ok(driverSrc.includes('timeoutMs = 20000'));
+  assert.ok(driverSrc.includes('peekPage.close({ runBeforeUnload: false })'));
+  assert.ok(driverSrc.includes('hasSnlm0e'));
+  assert.ok(driverSrc.includes('waitForActiveModelMatch'));
 });

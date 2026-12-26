@@ -2,7 +2,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { connectGeminiBrowser } from './browser.mjs';
 import { htmlToMarkdown } from './markdown.mjs';
-import { getDebugDir } from './paths.mjs';
+import {
+  ensureDataDirs,
+  getBrowserDisplayName,
+  getBrowserEngine,
+  getCooldownStatePath,
+  getDebugDir,
+} from './paths.mjs';
 import {
   buildGemUrl,
   extractGemIdFromUrl,
@@ -15,6 +21,7 @@ import {
 
 const GEMINI_HOME = 'https://gemini.google.com/app';
 const GEMINI_GEMS_URL = 'https://gemini.google.com/gems/view';
+const DEFAULT_BOT_CHALLENGE_COOLDOWN_MS = 5 * 60 * 1000;
 
 const TRANSIENT_ERROR_PATTERNS = [
   /^I encountered an error doing what you asked\.?(?:\s+Could you try again\??)?$/i,
@@ -26,13 +33,138 @@ const TRANSIENT_ERROR_PATTERNS = [
   /^(?:I(?:'m| am) sorry,?\s*)?(?:I(?:'m| am)|Gemini is)\s+(?:currently\s+)?at (?:full )?capacity\.?(?:\s+Please try again(?: later| in a moment)?\.?)?$/i,
 ];
 
+const SHORT_ENCOUNTERING_ERROR_RE =
+  /^I seem to be encountering an error\.?(?:\s+Can I (?:try something else for you|help you with something else(?: instead)?)\??)?$/i;
+
 export function detectTransientGeminiError(text) {
   const trimmed = String(text || '').trim();
   if (!trimmed || trimmed.length > 260) return null;
+  if (trimmed.length <= 220 && SHORT_ENCOUNTERING_ERROR_RE.test(trimmed)) {
+    return trimmed;
+  }
   for (const re of TRANSIENT_ERROR_PATTERNS) {
     if (re.test(trimmed)) return trimmed;
   }
   return null;
+}
+
+export function readBotChallengeCooldown({ engine = null } = {}) {
+  const resolvedEngine = getBrowserEngine(engine);
+  const filePath = getCooldownStatePath(resolvedEngine);
+  try {
+    if (!fs.existsSync(filePath)) return null;
+    const data = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    if (!data || typeof data.cooldownUntil !== 'number') return null;
+    if (Date.now() >= data.cooldownUntil) {
+      try {
+        fs.unlinkSync(filePath);
+      } catch {
+        // ignore
+      }
+      return null;
+    }
+    return {
+      ...data,
+      engine: resolvedEngine,
+      remainingMs: Math.max(0, data.cooldownUntil - Date.now()),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function recordBotChallengeCooldown({
+  engine = null,
+  url = '',
+  reason = '',
+  durationMs = DEFAULT_BOT_CHALLENGE_COOLDOWN_MS,
+} = {}) {
+  const resolvedEngine = getBrowserEngine(engine);
+  ensureDataDirs(resolvedEngine);
+  const filePath = getCooldownStatePath(resolvedEngine);
+  const now = Date.now();
+  const payload = {
+    engine: resolvedEngine,
+    recordedAt: new Date(now).toISOString(),
+    cooldownUntil: now + Math.max(1000, durationMs),
+    cooldownUntilIso: new Date(now + Math.max(1000, durationMs)).toISOString(),
+    url: String(url || ''),
+    reason: String(reason || ''),
+  };
+  const tmp = `${filePath}.${process.pid}.${now}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(payload, null, 2), 'utf8');
+  fs.renameSync(tmp, filePath);
+  return payload;
+}
+
+export function clearBotChallengeCooldown({ engine = null } = {}) {
+  const resolvedEngine = getBrowserEngine(engine);
+  const filePath = getCooldownStatePath(resolvedEngine);
+  try {
+    if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function assertNoBotChallengeCooldown({ engine = null } = {}) {
+  const active = readBotChallengeCooldown({ engine });
+  if (!active) return null;
+  const remainingSec = Math.ceil(active.remainingMs / 1000);
+  const err = new Error(
+    `Gemini Web bot-challenge cooldown is active for ${active.engine} (${remainingSec}s remaining until ${active.cooldownUntilIso}). Refusing to open or retry tabs during cooldown.`
+  );
+  err.code = 'GEMINI_BOT_CHALLENGE';
+  err.retryable = false;
+  err.details = active;
+  throw err;
+}
+
+export function evaluatePromptDeliveryPolicy(
+  prompt,
+  {
+    inlineMaxChars = 8000,
+    inlineMaxLines = 150,
+    spillChars = 12000,
+    spillLines = 300,
+    fallbackMaxChars = 60000,
+  } = {}
+) {
+  const text = String(prompt || '');
+  const charCount = text.length;
+  const lineCount = text ? text.split(/\r?\n/).length : 0;
+
+  if (charCount > spillChars || lineCount > spillLines) {
+    return {
+      mode: 'attach-txt',
+      extension: '.txt',
+      charCount,
+      lineCount,
+      canInlineFallback: charCount <= fallbackMaxChars,
+      fallbackMaxChars,
+    };
+  }
+
+  if (charCount <= inlineMaxChars && lineCount <= inlineMaxLines) {
+    return {
+      mode: 'inline',
+      extension: null,
+      charCount,
+      lineCount,
+      canInlineFallback: true,
+      fallbackMaxChars,
+    };
+  }
+
+  return {
+    mode: 'inline-prefer',
+    extension: null,
+    charCount,
+    lineCount,
+    canInlineFallback: charCount <= fallbackMaxChars,
+    fallbackMaxChars,
+  };
 }
 
 function sleep(ms) {
@@ -118,14 +250,30 @@ const STOP_SELECTORS = [
   'button:has(.stop-icon)',
 ];
 
-async function checkAuthState(page) {
+async function checkAuthState(page, { engine = null } = {}) {
+  const resolvedEngine = getBrowserEngine(engine);
+  const displayName = getBrowserDisplayName(resolvedEngine);
   const url = page.url();
-  if (/accounts\.google\.com|consent\.google\.com|google\.com\/sorry/i.test(url)) {
+
+  if (/google\.com\/sorry/i.test(url)) {
+    const reason = `Google bot/unusual-traffic challenge detected at ${url}. Entering 5-minute cooldown with zero retries; never auto-bypass.`;
+    const cooldown = recordBotChallengeCooldown({ engine: resolvedEngine, url, reason });
+    return {
+      authenticated: false,
+      code: 'GEMINI_BOT_CHALLENGE',
+      retryable: false,
+      url,
+      reason,
+      cooldown,
+    };
+  }
+
+  if (/accounts\.google\.com|consent\.google\.com/i.test(url)) {
     return {
       authenticated: false,
       code: 'AUTH_REQUIRED',
       url,
-      reason: `Redirected to ${url}. Run "gemini-web login" to sign in interactively in Brave.`,
+      reason: `Redirected to ${url}. Run "gemini-web login --browser ${resolvedEngine}" to sign in interactively in ${displayName}.`,
     };
   }
 
@@ -133,7 +281,7 @@ async function checkAuthState(page) {
   const promptBox = await firstVisibleLocator(page, PROMPT_SELECTORS, 12000);
 
   // IMPORTANT: Late-2026 gemini.google.com renders a guest prompt box even when signed out!
-  // Always inspect for explicit Sign-In buttons / guest banners / challenges BEFORE declaring authenticated.
+  // Always inspect for explicit Sign-In buttons, guest banners, SNlM0e token presence, model badge, and challenges BEFORE declaring authenticated.
   const diag = await page
     .evaluate(() => {
       const text = (document.body?.innerText || '').slice(0, 3000);
@@ -151,11 +299,19 @@ async function checkAuthState(page) {
         'a[aria-label*="Google Account" i], button[aria-label*="Google Account" i], img[src*="googleusercontent.com"]'
       );
       const hasCaptcha = /unusual traffic|verify you are human|captcha|not a robot/i.test(text);
+      const wiz = window.WIZ_global_data;
+      const hasSnlm0e = Boolean(wiz && typeof wiz.SNlM0e === 'string' && wiz.SNlM0e.length > 0);
+      const modeBtn =
+        document.querySelector('button[data-test-id="bard-mode-menu-button"]') ||
+        document.querySelector('bard-mode-switcher button');
+      const modelBadge = modeBtn ? (modeBtn.innerText || '').replace(/\s+/g, ' ').trim() : null;
       return {
         title: document.title,
         hasVisibleSignIn: !!visibleSignInEl,
         hasSignInBanner,
         hasAccountAvatar,
+        hasSnlm0e,
+        modelBadge,
         hasCaptcha,
         snippet: text.slice(0, 400),
       };
@@ -165,18 +321,23 @@ async function checkAuthState(page) {
       hasVisibleSignIn: false,
       hasSignInBanner: false,
       hasAccountAvatar: false,
+      hasSnlm0e: false,
+      modelBadge: null,
       hasCaptcha: false,
       snippet: '',
     }));
 
   if (diag.hasCaptcha) {
+    const reason = `Google presented a verification/challenge page. Entering 5-minute cooldown with zero retries; never auto-bypass — verify manually via "gemini-web login --browser ${resolvedEngine}".`;
+    const cooldown = recordBotChallengeCooldown({ engine: resolvedEngine, url: page.url(), reason });
     return {
       authenticated: false,
-      code: 'CHALLENGE_DETECTED',
+      code: 'GEMINI_BOT_CHALLENGE',
+      retryable: false,
       url: page.url(),
-      reason:
-        'Google presented a verification/challenge page. Never auto-bypass; run "gemini-web login" to verify manually in Brave.',
+      reason,
       diag,
+      cooldown,
     };
   }
 
@@ -185,8 +346,19 @@ async function checkAuthState(page) {
       authenticated: false,
       code: 'AUTH_REQUIRED',
       url: page.url(),
-      reason:
-        'Gemini Web is in signed-out guest mode ("Sign in" button detected). Run "gemini-web login --wait" to sign into your Google account in the dedicated Brave profile.',
+      reason: `Gemini Web is in signed-out guest mode ("Sign in" button detected). Run "gemini-web login --browser ${resolvedEngine} --wait" to sign into your Google account in the dedicated ${displayName} profile.`,
+      diag,
+    };
+  }
+
+  // Auth-downgrade guard: if neither SNlM0e CSRF token nor account avatar is present while promptBox rendered,
+  // treat as silent guest downgrade rather than sending into a signed-out session.
+  if (promptBox && !diag.hasSnlm0e && !diag.hasAccountAvatar) {
+    return {
+      authenticated: false,
+      code: 'AUTH_REQUIRED',
+      url: page.url(),
+      reason: `Gemini Web session appears downgraded (missing SNlM0e session token and account avatar). Run "gemini-web login --browser ${resolvedEngine} --wait" to re-authenticate in ${displayName}.`,
       diag,
     };
   }
@@ -227,7 +399,7 @@ async function getOrOpenPage(context, targetUrl, { isNewChat = false } = {}) {
 
 export async function waitForExistingThreadHydration(
   page,
-  { timeoutMs = 12000, settleMs = 250, pollMs = 150, maxSettleWindowMs = 2000 } = {}
+  { timeoutMs = 20000, settleMs = 250, pollMs = 150, maxSettleWindowMs = 2000 } = {}
 ) {
   // Use { state: 'attached' } because 10-turn DOM virtualization keeps older turns off-screen/hidden;
   // default { state: 'visible' } would stall the full timeout even when turns are already hydrated.
@@ -265,17 +437,18 @@ export async function waitForExistingThreadHydration(
   return { hydrated: prev.userCount + prev.modelCount > 0, ...prev };
 }
 
-async function navigateToGemini(context, targetUrl, { isNewChat = false } = {}) {
+async function navigateToGemini(context, targetUrl, { isNewChat = false, engine = null } = {}) {
   const { page, alreadyOnUrl } = await getOrOpenPage(context, targetUrl, { isNewChat });
   page.setDefaultTimeout(30000);
   if (!alreadyOnUrl) {
     await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
   }
-  const auth = await checkAuthState(page);
+  const auth = await checkAuthState(page, { engine });
   if (!auth.authenticated) {
     const screenshot = await saveDebugScreenshot(page, 'auth-check');
     const err = new Error(auth.reason);
     err.code = auth.code;
+    if (typeof auth.retryable === 'boolean') err.retryable = auth.retryable;
     err.details = { ...auth, screenshot };
     throw err;
   }
@@ -303,6 +476,21 @@ async function navigateToGemini(context, targetUrl, { isNewChat = false } = {}) 
   }
 
   return { page, promptBox: auth.promptBox };
+}
+
+async function waitForActiveModelMatch(page, tokens, { timeoutMs = 1500, pollMs = 150 } = {}) {
+  const wanted = (tokens || []).filter(Boolean).map((t) => String(t).trim().toLowerCase());
+  const deadline = Date.now() + Math.max(0, timeoutMs);
+  let active = await readActiveModel(page);
+  while (Date.now() < deadline) {
+    const lower = String(active || '').toLowerCase();
+    if (wanted.length > 0 && wanted.every((t) => lower.includes(t))) {
+      return active;
+    }
+    await sleep(pollMs);
+    active = await readActiveModel(page);
+  }
+  return active;
 }
 
 async function selectModelMode(page, requestedModel, thinkingLevel = null) {
@@ -355,10 +543,9 @@ async function selectModelMode(page, requestedModel, thinkingLevel = null) {
           const lower = text.toLowerCase();
           if (lower.includes(target) && lower.includes(tlTarget)) {
             await item.click();
-            await sleep(550);
+            activeModel = await waitForActiveModelMatch(page, [target, tlTarget], { timeoutMs: 1500 });
             changed = true;
             matched = true;
-            activeModel = await readActiveModel(page);
             return { changed, activeModel, thinkingLevel };
           }
         }
@@ -372,10 +559,9 @@ async function selectModelMode(page, requestedModel, thinkingLevel = null) {
         seen.push(text);
         if (text.toLowerCase().includes(target)) {
           await item.click();
-          await sleep(550);
+          activeModel = await waitForActiveModelMatch(page, [target], { timeoutMs: 1500 });
           changed = true;
           matched = true;
-          activeModel = await readActiveModel(page);
           break;
         }
       }
@@ -481,10 +667,9 @@ async function selectModelMode(page, requestedModel, thinkingLevel = null) {
 
     if (option) {
       await option.click();
-      await sleep(550);
       selectedThinkingLevel = thinkingLevel;
       changed = true;
-      activeModel = await readActiveModel(page);
+      activeModel = await waitForActiveModelMatch(page, [modelTarget, tlTarget], { timeoutMs: 1500 });
     } else {
       await page.keyboard.press('Escape').catch(() => {});
       await page.keyboard.press('Escape').catch(() => {});
@@ -1255,7 +1440,7 @@ export async function waitForStandardReply(
         });
       }
       await page.reload({ waitUntil: 'domcontentloaded', timeout: 45000 }).catch(() => {});
-      await page.waitForSelector('user-query, model-response', { timeout: 15000 }).catch(() => {});
+      await page.waitForSelector('user-query, model-response', { state: 'attached', timeout: 15000 }).catch(() => {});
       await sleepAbortable(1200, signal);
 
       // Post-reload check: if the submitted turn vanished server-side and nothing is generating, fail fast
@@ -1509,7 +1694,7 @@ async function peekThreadTerminalState(
     await peekPage.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
     throwIfAborted(signal);
     if (typeof peekPage.waitForSelector === 'function') {
-      await peekPage.waitForSelector('user-query, model-response', { timeout: 12000 }).catch(() => {});
+      await peekPage.waitForSelector('user-query, model-response', { state: 'attached', timeout: 12000 }).catch(() => {});
     }
     await sleepAbortable(800, signal);
 
@@ -1563,7 +1748,7 @@ async function peekThreadTerminalState(
     return { terminal: false, reason: `peek-error:${err.message}` };
   } finally {
     if (peekPage) {
-      await peekPage.close().catch(() => {});
+      await peekPage.close({ runBeforeUnload: false }).catch(() => {});
     }
   }
 }
@@ -1747,7 +1932,7 @@ export async function waitForDeepResearchReport(
       }
       throwIfAborted(signal);
       await page.reload({ waitUntil: 'domcontentloaded', timeout: 45000 }).catch(() => {});
-      await page.waitForSelector('user-query, model-response', { timeout: 15000 }).catch(() => {});
+      await page.waitForSelector('user-query, model-response', { state: 'attached', timeout: 15000 }).catch(() => {});
       await sleepAbortable(1200, signal);
       throwIfAborted(signal);
 
@@ -1858,7 +2043,7 @@ export async function waitForDeepResearchReport(
         }
         throwIfAborted(signal);
         await page.reload({ waitUntil: 'domcontentloaded', timeout: 45000 }).catch(() => {});
-        await page.waitForSelector('user-query, model-response', { timeout: 15000 }).catch(() => {});
+        await page.waitForSelector('user-query, model-response', { state: 'attached', timeout: 15000 }).catch(() => {});
         await sleepAbortable(1200, signal);
         throwIfAborted(signal);
         lastSnapshot = '';
@@ -1969,11 +2154,13 @@ async function readPageTitle(page) {
     .catch(() => null);
 }
 
-export async function runDoctor({ headless = true, screenshot = false } = {}) {
+export async function runDoctor({ headless = true, screenshot = false, browser = null, disableQuic = null } = {}) {
+  const resolvedEngine = getBrowserEngine(browser);
+  assertNoBotChallengeCooldown({ engine: resolvedEngine });
   return withBrowserLock(async () => {
-    const conn = await connectGeminiBrowser({ headless });
+    const conn = await connectGeminiBrowser({ headless, engine: resolvedEngine, disableQuic });
     try {
-      const { page } = await navigateToGemini(conn.context, GEMINI_HOME);
+      const { page } = await navigateToGemini(conn.context, GEMINI_HOME, { engine: resolvedEngine });
       // Wait for mode switcher & prompt bar controls to finish hydrating
       await page.waitForSelector('button[data-test-id="bard-mode-menu-button"]', { timeout: 8000 }).catch(() => {});
       await sleep(400);
@@ -2040,8 +2227,10 @@ export async function runDoctor({ headless = true, screenshot = false } = {}) {
         ok: true,
         authenticated: true,
         daemon: {
+          engine: conn.daemon.engine || resolvedEngine,
           port: conn.daemon.port,
           headless: conn.daemon.headless,
+          disableQuic: Boolean(conn.daemon.disableQuic),
           browserVersion: conn.daemon.browserVersion,
         },
         activeModel,
@@ -2052,7 +2241,7 @@ export async function runDoctor({ headless = true, screenshot = false } = {}) {
     } finally {
       await conn.disconnect();
     }
-  });
+  }, { engine: resolvedEngine });
 }
 
 export async function sendMessage({
@@ -2070,6 +2259,8 @@ export async function sendMessage({
   includeThoughts = false,
   timeoutMs = null,
   headless = true,
+  browser = null,
+  disableQuic = null,
   signal = null,
   onProgress = null,
 }) {
@@ -2077,6 +2268,8 @@ export async function sendMessage({
     throw new Error('Prompt is required unless --confirm-research is set.');
   }
   throwIfAborted(signal);
+  const resolvedEngine = getBrowserEngine(browser);
+  assertNoBotChallengeCooldown({ engine: resolvedEngine });
 
   const startedAt = Date.now();
   const effectiveTimeout = timeoutMs || (deepResearch || confirmResearch ? 25 * 60 * 1000 : 420000);
@@ -2087,8 +2280,8 @@ export async function sendMessage({
   return withBrowserLock(
     async () => {
       throwIfAborted(signal);
-      emit({ phase: 'connecting' });
-      const conn = await connectGeminiBrowser({ headless });
+      emit({ phase: 'connecting', engine: resolvedEngine });
+      const conn = await connectGeminiBrowser({ headless, engine: resolvedEngine, disableQuic });
       try {
         throwIfAborted(signal);
         let targetUrl = GEMINI_HOME;
@@ -2103,7 +2296,10 @@ export async function sendMessage({
         }
 
         emit({ phase: 'navigating', targetUrl });
-        const { page, promptBox } = await navigateToGemini(conn.context, targetUrl, { isNewChat });
+        const { page, promptBox } = await navigateToGemini(conn.context, targetUrl, {
+          isNewChat,
+          engine: resolvedEngine,
+        });
         const initialUrl = page.url();
         throwIfAborted(signal);
 
@@ -2320,16 +2516,25 @@ export async function sendMessage({
         await conn.disconnect();
       }
     },
-    { timeoutMs: effectiveTimeout + 60000 }
+    { timeoutMs: effectiveTimeout + 60000, engine: resolvedEngine }
   );
 }
 
-export async function readThread({ thread, limit = 10, includeThoughts = false, headless = true }) {
+export async function readThread({
+  thread,
+  limit = 10,
+  includeThoughts = false,
+  headless = true,
+  browser = null,
+  disableQuic = null,
+}) {
   const target = resolveThreadTarget(thread);
+  const resolvedEngine = getBrowserEngine(browser);
+  assertNoBotChallengeCooldown({ engine: resolvedEngine });
   return withBrowserLock(async () => {
-    const conn = await connectGeminiBrowser({ headless });
+    const conn = await connectGeminiBrowser({ headless, engine: resolvedEngine, disableQuic });
     try {
-      const { page } = await navigateToGemini(conn.context, target.url);
+      const { page } = await navigateToGemini(conn.context, target.url, { engine: resolvedEngine });
       // Wait for at least one turn to hydrate (attached, not visible, for 10-turn virtualized threads)
       await page.waitForSelector('user-query, model-response', { state: 'attached', timeout: 15000 }).catch(() => {});
       await sleep(800);
@@ -2391,14 +2596,16 @@ export async function readThread({ thread, limit = 10, includeThoughts = false, 
     } finally {
       await conn.disconnect();
     }
-  });
+  }, { engine: resolvedEngine });
 }
 
-export async function listGems({ headless = true } = {}) {
+export async function listGems({ headless = true, browser = null, disableQuic = null } = {}) {
+  const resolvedEngine = getBrowserEngine(browser);
+  assertNoBotChallengeCooldown({ engine: resolvedEngine });
   return withBrowserLock(async () => {
-    const conn = await connectGeminiBrowser({ headless });
+    const conn = await connectGeminiBrowser({ headless, engine: resolvedEngine, disableQuic });
     try {
-      const { page } = await navigateToGemini(conn.context, GEMINI_GEMS_URL);
+      const { page } = await navigateToGemini(conn.context, GEMINI_GEMS_URL, { engine: resolvedEngine });
       await sleep(1500);
 
       const gems = await page.evaluate(() => {
@@ -2422,10 +2629,16 @@ export async function listGems({ headless = true } = {}) {
     } finally {
       await conn.disconnect();
     }
-  });
+  }, { engine: resolvedEngine });
 }
 
-export async function listThreads({ remote = false, limit = 20, headless = true } = {}) {
+export async function listThreads({
+  remote = false,
+  limit = 20,
+  headless = true,
+  browser = null,
+  disableQuic = null,
+} = {}) {
   const local = Object.values(loadThreads()).sort((a, b) =>
     (b.updatedAt || '').localeCompare(a.updatedAt || '')
   );
@@ -2434,10 +2647,12 @@ export async function listThreads({ remote = false, limit = 20, headless = true 
     return { ok: true, localCount: local.length, local };
   }
 
+  const resolvedEngine = getBrowserEngine(browser);
+  assertNoBotChallengeCooldown({ engine: resolvedEngine });
   return withBrowserLock(async () => {
-    const conn = await connectGeminiBrowser({ headless });
+    const conn = await connectGeminiBrowser({ headless, engine: resolvedEngine, disableQuic });
     try {
-      const { page } = await navigateToGemini(conn.context, GEMINI_HOME);
+      const { page } = await navigateToGemini(conn.context, GEMINI_HOME, { engine: resolvedEngine });
       await page.waitForSelector('a[href*="/app/"]', { timeout: 6000 }).catch(() => {});
 
       // Expand sidebar if collapsed
@@ -2482,5 +2697,5 @@ export async function listThreads({ remote = false, limit = 20, headless = true 
     } finally {
       await conn.disconnect();
     }
-  });
+  }, { engine: resolvedEngine });
 }

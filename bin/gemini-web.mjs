@@ -5,8 +5,10 @@ import {
   getDaemonStatus,
   launchInteractiveLogin,
   stopDaemon,
+  verifyChromePrivacySettings,
 } from '../src/gemini/browser.mjs';
 import { listGems, listThreads, readThread, runDoctor, sendMessage } from '../src/gemini/driver.mjs';
+import { getBrowserDisplayName, getBrowserEngine, getProfileDir } from '../src/gemini/paths.mjs';
 
 function parseArgs(argv) {
   const positionals = [];
@@ -34,6 +36,8 @@ function parseArgs(argv) {
       'minimized',
       'wait',
       'foreground',
+      'disable-quic',
+      'enable-quic',
       'help',
     ]);
 
@@ -61,18 +65,22 @@ async function readStdinText() {
 }
 
 function printHelp() {
-  console.log(`gemini-web - Headless Brave CDP CLI for real gemini.google.com
+  console.log(`gemini-web - Headless Chromium (Chrome / Brave) CDP CLI for real gemini.google.com
 
 Commands:
-  login [--wait] [--url <url>]           Open visible Brave (dedicated profile, zero automation flags) for one-time Google sign-in
-  daemon <start|status|stop> [--visible] Manage background headless Brave CDP daemon
-  doctor [--screenshot] [--json]         Verify Google login and inspect live Gemini DOM selectors
-  send [prompt] [options]                Send a prompt (new chat, follow-up, Gem, file upload, or Deep Research)
-  read <thread-id|alias|url> [--limit N] Read recent turns from an existing Gemini thread
-  threads [--remote] [--limit N]         List saved local threads (and optionally recent Gemini sidebar chats)
-  gems [--json]                          List Gems from https://gemini.google.com/gems/view
+  login [--browser chrome|brave] [--wait] [--url <url>]  Open visible browser (dedicated profile, zero automation flags) for one-time Google sign-in
+  daemon <start|status|stop> [--browser chrome|brave] [--visible] [--disable-quic|--enable-quic]
+  privacy-check [--browser chrome] [--json]              Verify isolated Chrome 159 privacy toggles in Preferences & Local State
+  doctor [--browser chrome|brave] [--screenshot] [--json] Verify Google login and inspect live Gemini DOM selectors
+  send [prompt] [options]                                Send a prompt (new chat, follow-up, Gem, file upload, or Deep Research)
+  read <thread-id|alias|url> [--limit N]                 Read recent turns from an existing Gemini thread
+  threads [--remote] [--limit N]                         List saved local threads (and optionally recent Gemini sidebar chats)
+  gems [--json]                                          List Gems from https://gemini.google.com/gems/view
 
-Send Options:
+Send / Common Options:
+  --browser <chrome|brave> Select dedicated browser engine (or set GEMINI_BROWSER)
+  --disable-quic          Force --disable-quic when starting CDP daemon
+  --enable-quic           Keep QUIC enabled when starting CDP daemon (for E1 A/B checks)
   --prompt <text>         Prompt text (or pass positional text, --prompt-file <path>, or stdin "-")
   --prompt-file <path>    Read prompt text from a UTF-8 file
   --thread <id|alias|url> Continue an existing Gemini conversation thread
@@ -87,7 +95,7 @@ Send Options:
   --confirm-research      Click "Start research" on an existing --thread with a pending plan
   --include-thoughts      Include Gemini Thinking block when available
   --timeout <ms>          Override response timeout in milliseconds
-  --visible               Run Brave visibly (debugging) instead of --headless=new
+  --visible               Run browser visibly (debugging) instead of --headless=new
   --json                  Output structured JSON
 `);
 }
@@ -106,6 +114,8 @@ async function main() {
   const { command, rest, flags } = parseArgs(process.argv.slice(2));
   const asJson = !!flags.json;
   const headless = !flags.visible;
+  const browser = flags.browser ? getBrowserEngine(flags.browser) : null;
+  const disableQuic = flags['disable-quic'] ? true : flags['enable-quic'] ? false : null;
 
   if (flags.help || command === 'help') {
     printHelp();
@@ -113,38 +123,55 @@ async function main() {
   }
 
   if (command === 'login') {
+    const resolvedEngine = getBrowserEngine(browser);
+    const displayName = getBrowserDisplayName(resolvedEngine);
     const res = await launchInteractiveLogin({
       detach: !flags.wait,
       url: flags.url || 'https://gemini.google.com/app',
+      engine: resolvedEngine,
     });
     output(res, asJson, (r) => {
       if (r.alreadyOpen) {
         console.log(r.message);
       } else {
-        console.log(`Launched Brave for one-time Google login (PID: ${r.pid}).`);
+        console.log(`Launched ${displayName} for one-time Google login (PID: ${r.pid}).`);
         console.log(`Profile: ${r.profileDir}`);
-        console.log('1. Sign into your Google account at https://gemini.google.com/app.');
-        console.log('2. Optional: Click the Brave Shields icon and turn Shields DOWN for gemini.google.com if anything is blocked.');
-        console.log('3. Once the Gemini prompt box loads, close that Brave window completely.');
+        console.log('1. Sign into your Google account at https://gemini.google.com/app (web login only — keep Chrome Sync OFF).');
+        if (resolvedEngine === 'chrome') {
+          console.log('2. In chrome://settings, turn OFF: Sync, Gemini in Chrome/auto-browse, Usage & crash reporting, Enhanced Safe Browsing, Make searches and browsing better (URL-keyed telemetry), and Ad Privacy.');
+        } else {
+          console.log('2. Optional: Review Brave Shields for gemini.google.com.');
+        }
+        console.log(`3. Once the Gemini prompt box loads, close that ${displayName} window completely.`);
       }
     });
+    return;
+  }
+
+  if (command === 'privacy-check') {
+    const resolvedEngine = getBrowserEngine(browser || 'chrome');
+    const res = await verifyChromePrivacySettings(getProfileDir(resolvedEngine), { waitForUnlock: true });
+    output(res, asJson);
+    if (!res.ok) process.exitCode = 1;
     return;
   }
 
   if (command === 'daemon') {
     const action = rest[0] || 'status';
     if (action === 'status') {
-      const st = await getDaemonStatus();
+      const st = await getDaemonStatus({ engine: browser });
       output(st, asJson);
     } else if (action === 'start') {
       const st = await ensureHeadlessDaemon({
         headless: !flags.visible && !flags.minimized,
         minimized: !!flags.minimized,
         foreground: !!flags.foreground,
+        engine: browser,
+        disableQuic,
       });
       if (!flags.foreground) output(st, asJson);
     } else if (action === 'stop') {
-      const st = await stopDaemon();
+      const st = await stopDaemon({ engine: browser });
       output(st, asJson);
     } else {
       throw new Error(`Unknown daemon action "${action}". Use start, status, or stop.`);
@@ -153,10 +180,10 @@ async function main() {
   }
 
   if (command === 'doctor') {
-    const res = await runDoctor({ headless, screenshot: !!flags.screenshot });
+    const res = await runDoctor({ headless, screenshot: !!flags.screenshot, browser, disableQuic });
     output(res, asJson, (r) => {
       console.log(`Authenticated: ${r.authenticated}`);
-      console.log(`Browser: ${r.daemon.browserVersion} (port ${r.daemon.port}, headless=${r.daemon.headless})`);
+      console.log(`Browser: ${r.daemon.browserVersion} (${r.daemon.engine || 'brave'}, port ${r.daemon.port}, headless=${r.daemon.headless}, disableQuic=${r.daemon.disableQuic})`);
       console.log(`Active model: ${r.activeModel || '(unknown)'}`);
       console.log(`Available models: ${r.modelOptions.join(' | ') || '(none detected)'}`);
       console.log(`DOM counts: ${JSON.stringify(r.probe.counts)}`);
@@ -188,6 +215,8 @@ async function main() {
       includeThoughts: !!flags['include-thoughts'],
       timeoutMs: flags.timeout ? Number(flags.timeout) : null,
       headless,
+      browser,
+      disableQuic,
     });
 
     output(res, asJson, (r) => {
@@ -214,6 +243,8 @@ async function main() {
       limit: flags.limit ? Number(flags.limit) : 10,
       includeThoughts: !!flags['include-thoughts'],
       headless,
+      browser,
+      disableQuic,
     });
     output(res, asJson, (r) => {
       console.log(`Thread: ${r.title || r.threadId} (${r.url})\n`);
@@ -229,13 +260,15 @@ async function main() {
       remote: !!flags.remote,
       limit: flags.limit ? Number(flags.limit) : 20,
       headless,
+      browser,
+      disableQuic,
     });
     output(res, asJson);
     return;
   }
 
   if (command === 'gems') {
-    const res = await listGems({ headless });
+    const res = await listGems({ headless, browser, disableQuic });
     output(res, asJson);
     return;
   }

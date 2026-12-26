@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { spawnDetachedProcess } from '../shared/detached-spawn.mjs';
+import { scrubLoopbackProxyEnv, spawnDetachedProcess } from '../shared/detached-spawn.mjs';
 import { getHubInfoPath, isProcessAlive, readJsonSafe } from './paths.mjs';
 import { readHubToken } from './security.mjs';
 
@@ -12,6 +12,7 @@ async function sleep(ms) {
 }
 
 export async function getHubHealth(info = readJsonSafe(getHubInfoPath(), null)) {
+  scrubLoopbackProxyEnv(process.env);
   if (!info?.port) return null;
   if (info.pid && !isProcessAlive(info.pid)) return null;
   try {
@@ -49,6 +50,7 @@ export async function ensureHubRunning({ timeoutMs = 15000 } = {}) {
 }
 
 export async function hubRequest(route, { method = 'GET', body = undefined, caller = 'cli', timeoutMs = 60000 } = {}) {
+  scrubLoopbackProxyEnv(process.env);
   const info = await ensureHubRunning();
   const token = readHubToken();
   if (!token) {

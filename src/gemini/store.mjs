@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import { ensureDataDirs, getLockFilePath, getThreadsStorePath } from './paths.mjs';
+import { ensureDataDirs, getBrowserEngine, getLockFilePath, getThreadsStorePath } from './paths.mjs';
 
 function readJsonSafe(filePath, fallback) {
   try {
@@ -140,71 +140,139 @@ function isPidAlive(pid) {
   }
 }
 
-export async function withBrowserLock(fn, { timeoutMs = 120000 } = {}) {
-  ensureDataDirs();
-  const lockPath = getLockFilePath();
+function isLockStale(lockPath) {
+  let stat = null;
+  try {
+    stat = fs.statSync(lockPath);
+  } catch {
+    return { missing: true, stale: false, info: null };
+  }
+
+  const info = readJsonSafe(lockPath, null);
+  const ageMs = Date.now() - stat.mtimeMs;
+  const staleByPid = Boolean(info?.pid && !isPidAlive(info.pid));
+  // Only treat an unreadable/empty lock as stale after 5s so we never steal a lock mid-write
+  const staleByCorrupt = !info && ageMs > 5000;
+  const staleByAge = Boolean(
+    info?.acquiredAt && Date.now() - Date.parse(info.acquiredAt) > 35 * 60 * 1000
+  );
+
+  return {
+    missing: false,
+    stale: staleByPid || staleByCorrupt || staleByAge,
+    info,
+  };
+}
+
+function tryAcquireLockFile(lockPath, ownerId) {
+  try {
+    const fd = fs.openSync(lockPath, 'wx');
+    try {
+      fs.writeFileSync(
+        fd,
+        JSON.stringify({ pid: process.pid, ownerId, acquiredAt: new Date().toISOString() }),
+        'utf8'
+      );
+    } finally {
+      fs.closeSync(fd);
+    }
+    return { acquired: true, info: null };
+  } catch (err) {
+    if (err.code !== 'EEXIST') throw err;
+    const status = isLockStale(lockPath);
+    if (status.missing) {
+      return { acquired: false, retryImmediately: true, info: null };
+    }
+    if (status.stale) {
+      try {
+        fs.unlinkSync(lockPath);
+      } catch {
+        // race ok
+      }
+      return { acquired: false, retryImmediately: true, info: status.info };
+    }
+    return { acquired: false, retryImmediately: false, info: status.info };
+  }
+}
+
+function releaseLockFile(lockPath, ownerId) {
+  try {
+    const info = readJsonSafe(lockPath, null);
+    if (info?.ownerId === ownerId) {
+      fs.unlinkSync(lockPath);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+export function isBrowserLockHeld({ engine = null } = {}) {
+  const resolvedEngine = getBrowserEngine(engine);
+  const lockPath = getLockFilePath(resolvedEngine);
+  const status = isLockStale(lockPath);
+  if (status.missing || status.stale) {
+    return { locked: false, pid: null, lockPath, engine: resolvedEngine };
+  }
+  return {
+    locked: true,
+    pid: status.info?.pid || null,
+    ownerId: status.info?.ownerId || null,
+    acquiredAt: status.info?.acquiredAt || null,
+    lockPath,
+    engine: resolvedEngine,
+  };
+}
+
+export async function tryBrowserLock(fn, { engine = null } = {}) {
+  const resolvedEngine = getBrowserEngine(engine);
+  ensureDataDirs(resolvedEngine);
+  const lockPath = getLockFilePath(resolvedEngine);
+  const ownerId = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
+  let attempt = tryAcquireLockFile(lockPath, ownerId);
+  if (!attempt.acquired && attempt.retryImmediately) {
+    attempt = tryAcquireLockFile(lockPath, ownerId);
+  }
+  if (!attempt.acquired) {
+    return {
+      acquired: false,
+      heldByPid: attempt.info?.pid || null,
+      lockPath,
+      engine: resolvedEngine,
+    };
+  }
+
+  try {
+    const result = await fn();
+    return { acquired: true, result, lockPath, engine: resolvedEngine };
+  } finally {
+    releaseLockFile(lockPath, ownerId);
+  }
+}
+
+export async function withBrowserLock(fn, { timeoutMs = 120000, engine = null } = {}) {
+  const resolvedEngine = getBrowserEngine(engine);
+  ensureDataDirs(resolvedEngine);
+  const lockPath = getLockFilePath(resolvedEngine);
   const deadline = Date.now() + timeoutMs;
   const ownerId = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
   while (true) {
-    try {
-      const fd = fs.openSync(lockPath, 'wx');
-      try {
-        fs.writeFileSync(
-          fd,
-          JSON.stringify({ pid: process.pid, ownerId, acquiredAt: new Date().toISOString() }),
-          'utf8'
-        );
-      } finally {
-        fs.closeSync(fd);
-      }
-      break;
-    } catch (err) {
-      if (err.code !== 'EEXIST') throw err;
+    const attempt = tryAcquireLockFile(lockPath, ownerId);
+    if (attempt.acquired) break;
+    if (attempt.retryImmediately) continue;
 
-      let stat = null;
-      try {
-        stat = fs.statSync(lockPath);
-      } catch {
-        continue; // Lock was just released
-      }
-
-      const info = readJsonSafe(lockPath, null);
-      const ageMs = Date.now() - stat.mtimeMs;
-      const staleByPid = Boolean(info?.pid && !isPidAlive(info.pid));
-      // Only treat an unreadable/empty lock as stale after 5s so we never steal a lock mid-write
-      const staleByCorrupt = !info && ageMs > 5000;
-      const staleByAge = Boolean(
-        info?.acquiredAt && Date.now() - Date.parse(info.acquiredAt) > 35 * 60 * 1000
+    if (Date.now() > deadline) {
+      throw new Error(
+        `Timed out waiting for Gemini browser lock (${lockPath}) held by PID ${attempt.info?.pid || 'unknown'}.`
       );
-
-      if (staleByPid || staleByCorrupt || staleByAge) {
-        try {
-          fs.unlinkSync(lockPath);
-        } catch {
-          // race ok
-        }
-        continue;
-      }
-      if (Date.now() > deadline) {
-        throw new Error(
-          `Timed out waiting for Gemini browser lock (${lockPath}) held by PID ${info?.pid || 'unknown'}.`
-        );
-      }
-      await new Promise((r) => setTimeout(r, 250));
     }
+    await new Promise((r) => setTimeout(r, 250));
   }
 
   try {
     return await fn();
   } finally {
-    try {
-      const info = readJsonSafe(lockPath, null);
-      if (info?.ownerId === ownerId) {
-        fs.unlinkSync(lockPath);
-      }
-    } catch {
-      // ignore
-    }
+    releaseLockFile(lockPath, ownerId);
   }
 }

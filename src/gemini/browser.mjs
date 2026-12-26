@@ -1,20 +1,128 @@
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
 import { chromium } from 'playwright-core';
-import { spawnDetachedProcess } from '../shared/detached-spawn.mjs';
+import {
+  buildCleanLocalEnv,
+  scrubLoopbackProxyEnv,
+  spawnDetachedProcess,
+} from '../shared/detached-spawn.mjs';
 import {
   ensureDataDirs,
-  findBraveExecutable,
-  getBraveProfileDir,
+  findBrowserExecutable,
+  getBrowserDisplayName,
+  getBrowserEngine,
   getDaemonStatePath,
+  getDefaultCdpPort,
+  getProfileDir,
 } from './paths.mjs';
 
-const DEFAULT_CDP_PORT = Number(process.env.GEMINI_CDP_PORT || 9333);
+function isPidAlive(pid) {
+  if (!pid || typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+export function resolveDisableQuic({ disableQuic = null, engine = getBrowserEngine() } = {}) {
+  if (typeof disableQuic === 'boolean') return disableQuic;
+  const raw = String(process.env.GEMINI_DISABLE_QUIC ?? '').trim().toLowerCase();
+  if (raw === '1' || raw === 'true' || raw === 'yes') return true;
+  if (raw === '0' || raw === 'false' || raw === 'no') return false;
+  return getBrowserEngine(engine) === 'chrome';
+}
+
+export function parseNetstatListeningPid(netstatOutput, port) {
+  const targetPort = Number(port);
+  if (!Number.isInteger(targetPort) || targetPort <= 0) {
+    return { owned: false, pid: null, address: null };
+  }
+  const exactHosts = new Set([
+    `127.0.0.1:${targetPort}`,
+    `[::1]:${targetPort}`,
+    `0.0.0.0:${targetPort}`,
+    `[::]:${targetPort}`,
+  ]);
+
+  const lines = String(netstatOutput || '').split(/\r?\n/);
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed || !/^TCP\s+/i.test(trimmed)) continue;
+    const cols = trimmed.split(/\s+/);
+    // Windows netstat -ano -p tcp: Proto LocalAddress ForeignAddress State PID
+    if (cols.length < 5) continue;
+    const localAddr = cols[1];
+    const state = cols[3];
+    const pid = Number.parseInt(cols[4], 10);
+    if (String(state).toUpperCase() !== 'LISTENING') continue;
+    if (!exactHosts.has(localAddr)) continue;
+    if (Number.isInteger(pid) && pid > 0) {
+      return { owned: true, pid, address: localAddr };
+    }
+  }
+  return { owned: false, pid: null, address: null };
+}
+
+export function getListeningPidForPort(port, { execFileSyncFn = execFileSync } = {}) {
+  if (process.platform !== 'win32') {
+    return { supported: false, owned: false, pid: null, address: null };
+  }
+  try {
+    const out = execFileSyncFn('netstat.exe', ['-ano', '-p', 'tcp'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+      timeout: 2500,
+      env: buildCleanLocalEnv(),
+    });
+    const parsed = parseNetstatListeningPid(out, port);
+    return { supported: true, ...parsed };
+  } catch (err) {
+    return { supported: false, owned: false, pid: null, address: null, error: err?.message || String(err) };
+  }
+}
+
+export function verifyPortOwnership(
+  port,
+  expectedPids,
+  { getListeningPidFn = getListeningPidForPort, isPidAliveFn = isPidAlive } = {}
+) {
+  const allowed = new Set(
+    (Array.isArray(expectedPids) ? expectedPids : [expectedPids])
+      .map((p) => Number(p))
+      .filter((p) => Number.isInteger(p) && p > 0)
+  );
+  const check = getListeningPidFn(port);
+  if (!check || check.supported === false) {
+    return { ok: true, skipped: true, listeningPid: null };
+  }
+  if (!check.owned || !check.pid) {
+    return { ok: true, listeningPid: null, address: null };
+  }
+  if (allowed.size === 0 || !allowed.has(check.pid)) {
+    return {
+      ok: false,
+      code: 'port_owned_by_foreign_process',
+      listeningPid: check.pid,
+      listeningPidAlive: isPidAliveFn(check.pid),
+      expectedPids: Array.from(allowed),
+      address: check.address || null,
+    };
+  }
+  return {
+    ok: true,
+    listeningPid: check.pid,
+    listeningPidAlive: isPidAliveFn(check.pid),
+    address: check.address || null,
+  };
+}
 
 async function probeCdp(port, timeoutMs = 1500) {
+  scrubLoopbackProxyEnv(process.env);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -32,9 +140,9 @@ async function probeCdp(port, timeoutMs = 1500) {
   }
 }
 
-function readDaemonState() {
+function readDaemonState(engine = getBrowserEngine()) {
   try {
-    const p = getDaemonStatePath();
+    const p = getDaemonStatePath(engine);
     if (!fs.existsSync(p)) return null;
     return JSON.parse(fs.readFileSync(p, 'utf8'));
   } catch {
@@ -42,21 +150,21 @@ function readDaemonState() {
   }
 }
 
-function writeDaemonState(state) {
-  ensureDataDirs();
-  fs.writeFileSync(getDaemonStatePath(), JSON.stringify(state, null, 2), 'utf8');
+function writeDaemonState(state, engine = getBrowserEngine()) {
+  ensureDataDirs(engine);
+  fs.writeFileSync(getDaemonStatePath(engine), JSON.stringify(state, null, 2), 'utf8');
 }
 
-function clearDaemonState() {
+function clearDaemonState(engine = getBrowserEngine()) {
   try {
-    const p = getDaemonStatePath();
+    const p = getDaemonStatePath(engine);
     if (fs.existsSync(p)) fs.unlinkSync(p);
   } catch {
     // ignore
   }
 }
 
-function findFreePort(preferredPort = DEFAULT_CDP_PORT) {
+function findFreePort(preferredPort = getDefaultCdpPort()) {
   return new Promise((resolve, reject) => {
     const tryPort = (port) => {
       const srv = net.createServer();
@@ -65,7 +173,7 @@ function findFreePort(preferredPort = DEFAULT_CDP_PORT) {
         if (port !== 0) {
           tryPort(0);
         } else {
-          reject(new Error('Could not find a free local port for Brave CDP.'));
+          reject(new Error('Could not find a free local port for Chromium CDP.'));
         }
       });
       srv.listen(port, '127.0.0.1', () => {
@@ -78,7 +186,7 @@ function findFreePort(preferredPort = DEFAULT_CDP_PORT) {
   });
 }
 
-function isProfileLocked(profileDir = getBraveProfileDir()) {
+function isProfileLocked(profileDir = getProfileDir()) {
   // On Windows, Chromium uses lockfile inside user-data-dir when running
   const lockfile = path.join(profileDir, 'lockfile');
   if (!fs.existsSync(lockfile)) return false;
@@ -94,8 +202,8 @@ function isProfileLocked(profileDir = getBraveProfileDir()) {
 const SESSION_DIR_FILE_RE = /^(?:session|tabs)_/i;
 const LEGACY_SESSION_FILE_RE = /^(?:current|last) (?:session|tabs)$/i;
 
-export function pruneStaleBraveSessions(
-  profileDir = getBraveProfileDir(),
+export function pruneStaleChromiumSessions(
+  profileDir = getProfileDir(),
   { isLockedFn } = {}
 ) {
   const checkLocked = typeof isLockedFn === 'function' ? isLockedFn : () => isProfileLocked(profileDir);
@@ -146,6 +254,9 @@ export function pruneStaleBraveSessions(
     errors,
   };
 }
+
+// Backwards-compatible alias for existing callers/tests (BUG-014)
+export const pruneStaleBraveSessions = pruneStaleChromiumSessions;
 
 export async function closeOpenPagesBestEffort(browser, { timeoutMs = 2000 } = {}) {
   let timer = null;
@@ -213,12 +324,14 @@ function killPidTreeWindows(pid) {
   }
 }
 
-export function buildHeadlessUserAgentOverride(versionInfo) {
+export function buildHeadlessUserAgentOverride(versionInfo, { engine = null } = {}) {
   const rawUa = String(versionInfo?.['User-Agent'] || versionInfo?.userAgent || '').trim();
   if (!rawUa || !/HeadlessChrome\//i.test(rawUa)) {
     return null;
   }
 
+  const resolvedEngine = getBrowserEngine(engine || versionInfo?.engine || null);
+  const brandName = resolvedEngine === 'chrome' ? 'Google Chrome' : 'Brave';
   const userAgent = rawUa.replace(/HeadlessChrome\//gi, 'Chrome/');
   const browserStr = String(versionInfo?.Browser || versionInfo?.browserVersion || '');
   const versionMatch =
@@ -234,12 +347,12 @@ export function buildHeadlessUserAgentOverride(versionInfo) {
       brands: [
         { brand: 'Chromium', version: majorVersion },
         { brand: 'Not-A.Brand', version: '24' },
-        { brand: 'Brave', version: majorVersion },
+        { brand: brandName, version: majorVersion },
       ],
       fullVersionList: [
         { brand: 'Chromium', version: fullVersion },
         { brand: 'Not-A.Brand', version: '24.0.0.0' },
-        { brand: 'Brave', version: fullVersion },
+        { brand: brandName, version: fullVersion },
       ],
       fullVersion,
       platform: 'Windows',
@@ -253,8 +366,8 @@ export function buildHeadlessUserAgentOverride(versionInfo) {
   };
 }
 
-export async function applyHeadlessClientHintsOverride(context, versionInfo) {
-  const override = buildHeadlessUserAgentOverride(versionInfo);
+export async function applyHeadlessClientHintsOverride(context, versionInfo, { engine = null } = {}) {
+  const override = buildHeadlessUserAgentOverride(versionInfo, { engine });
   if (!override || !context) {
     return { applied: false, override: null, cleanup() {} };
   }
@@ -301,6 +414,80 @@ export async function applyHeadlessClientHintsOverride(context, versionInfo) {
   };
 }
 
+export async function applyPageLifecycleGuards(context) {
+  if (!context) {
+    return { applied: false, cleanup() {} };
+  }
+
+  const pageCleanups = new Map();
+  const attachPage = async (page) => {
+    if (!page || (typeof page.isClosed === 'function' && page.isClosed()) || pageCleanups.has(page)) {
+      return;
+    }
+    let cdp = null;
+    try {
+      cdp = await context.newCDPSession(page);
+      await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => {});
+      await cdp.send('Page.setWebLifecycleState', { state: 'active' }).catch(() => {});
+    } catch {
+      return;
+    }
+
+    const onFrameNavigated = (frame) => {
+      try {
+        if (typeof page.mainFrame === 'function' && frame !== page.mainFrame()) return;
+      } catch {
+        // continue best-effort
+      }
+      void cdp.send('Page.setWebLifecycleState', { state: 'active' }).catch(() => {});
+    };
+
+    if (typeof page.on === 'function') {
+      page.on('framenavigated', onFrameNavigated);
+    }
+
+    const detach = () => {
+      if (typeof page.off === 'function') {
+        page.off('framenavigated', onFrameNavigated);
+      } else if (typeof page.removeListener === 'function') {
+        page.removeListener('framenavigated', onFrameNavigated);
+      }
+      pageCleanups.delete(page);
+    };
+
+    pageCleanups.set(page, detach);
+    if (typeof page.once === 'function') {
+      page.once('close', detach);
+    }
+  };
+
+  const onPage = (page) => {
+    void attachPage(page);
+  };
+
+  if (typeof context.on === 'function') {
+    context.on('page', onPage);
+  }
+
+  const existingPages = typeof context.pages === 'function' ? context.pages() : [];
+  await Promise.all(existingPages.map((p) => attachPage(p)));
+
+  return {
+    applied: true,
+    cleanup() {
+      if (typeof context.off === 'function') {
+        context.off('page', onPage);
+      } else if (typeof context.removeListener === 'function') {
+        context.removeListener('page', onPage);
+      }
+      for (const detach of Array.from(pageCleanups.values())) {
+        detach();
+      }
+      pageCleanups.clear();
+    },
+  };
+}
+
 export async function waitForProfileUnlock({
   timeoutMs = 2500,
   pollMs = 100,
@@ -317,17 +504,168 @@ export async function waitForProfileUnlock({
   return { unlocked: true, waitedMs: Date.now() - startedAt };
 }
 
-export async function getDaemonStatus() {
-  const state = readDaemonState();
+function readJsonFileSafe(filePath) {
+  try {
+    if (!fs.existsSync(filePath)) return null;
+    return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+export async function verifyChromePrivacySettings(
+  profileDir = getProfileDir('chrome'),
+  { waitForUnlock = true, timeoutMs = 4000, isLockedFn = null } = {}
+) {
+  const checkLocked = typeof isLockedFn === 'function' ? isLockedFn : () => isProfileLocked(profileDir);
+  if (waitForUnlock) {
+    const unlock = await waitForProfileUnlock({ timeoutMs, pollMs: 100, isLockedFn: checkLocked });
+    if (!unlock.unlocked) {
+      return {
+        ok: false,
+        unlocked: false,
+        profileDir,
+        error: 'Profile is still locked by a running Chrome window; close Chrome completely first so Preferences and Local State finish flushing.',
+      };
+    }
+  } else if (checkLocked()) {
+    return {
+      ok: false,
+      unlocked: false,
+      profileDir,
+      error: 'Profile is locked; close Chrome first before verifying Preferences and Local State.',
+    };
+  }
+
+  const localStatePath = path.join(profileDir, 'Local State');
+  const preferencesPath = path.join(profileDir, 'Default', 'Preferences');
+  const localState = readJsonFileSafe(localStatePath);
+  const prefs = readJsonFileSafe(preferencesPath);
+
+  const syncRequested = prefs?.sync?.requested === true;
+  const syncHasSetup = prefs?.sync?.has_setup_completed === true;
+  const syncKeepEverything = prefs?.sync?.keep_everything_synced === true;
+  const syncOff = !syncRequested && !syncHasSetup && !syncKeepEverything;
+
+  const metricsEnabled = localState?.user_experience_metrics?.reporting_enabled === true;
+  const usageAndCrashOff = !metricsEnabled;
+
+  const sbEnhanced = prefs?.safebrowsing?.enhanced === true;
+  const sbScout = prefs?.safebrowsing?.scout_reporting_enabled === true;
+  const enhancedSafeBrowsingOff = !sbEnhanced && !sbScout;
+
+  const urlKeyedTelemetryEnabled = prefs?.url_keyed_anonymized_data_collection?.enabled === true;
+  const urlKeyedTelemetryOff = !urlKeyedTelemetryEnabled;
+
+  const m1 = prefs?.privacy_sandbox?.m1 || {};
+  const topicsEnabled = m1.topics_enabled === true;
+  const fledgeEnabled = m1.fledge_enabled === true;
+  const adMeasurementEnabled = m1.ad_measurement_enabled === true;
+  const adPrivacyOff = !topicsEnabled && !fledgeEnabled && !adMeasurementEnabled;
+
+  const glic = prefs?.glic || {};
+  const optGuide = prefs?.optimization_guide?.model_execution || {};
+  const geminiInChromeEnabled =
+    glic.completed_fre === true ||
+    glic.launcher_enabled === true ||
+    glic.pinned_to_tabstrip === true ||
+    prefs?.browser?.gemini_in_chrome_enabled === true ||
+    Object.values(optGuide).some((v) => v === 1 || v === true);
+  const geminiInChromeOff = !geminiInChromeEnabled;
+
+  const checks = {
+    chromeSyncOff: {
+      pass: syncOff,
+      observed: {
+        requested: prefs?.sync?.requested ?? null,
+        has_setup_completed: prefs?.sync?.has_setup_completed ?? null,
+        keep_everything_synced: prefs?.sync?.keep_everything_synced ?? null,
+      },
+    },
+    geminiInChromeOff: {
+      pass: geminiInChromeOff,
+      observed: {
+        glic: Object.keys(glic).length ? glic : null,
+        model_execution: Object.keys(optGuide).length ? optGuide : null,
+        browser_gemini_in_chrome_enabled: prefs?.browser?.gemini_in_chrome_enabled ?? null,
+      },
+    },
+    usageAndCrashReportingOff: {
+      pass: usageAndCrashOff,
+      source: 'Local State',
+      observed: {
+        reporting_enabled: localState?.user_experience_metrics?.reporting_enabled ?? null,
+      },
+    },
+    enhancedSafeBrowsingOff: {
+      pass: enhancedSafeBrowsingOff,
+      observed: {
+        enhanced: prefs?.safebrowsing?.enhanced ?? null,
+        scout_reporting_enabled: prefs?.safebrowsing?.scout_reporting_enabled ?? null,
+      },
+    },
+    urlKeyedTelemetryOff: {
+      pass: urlKeyedTelemetryOff,
+      observed: {
+        enabled: prefs?.url_keyed_anonymized_data_collection?.enabled ?? null,
+      },
+    },
+    adPrivacyOff: {
+      pass: adPrivacyOff,
+      observed: {
+        topics_enabled: m1.topics_enabled ?? null,
+        fledge_enabled: m1.fledge_enabled ?? null,
+        ad_measurement_enabled: m1.ad_measurement_enabled ?? null,
+      },
+    },
+  };
+
+  const allPassed =
+    Boolean(localState) &&
+    Boolean(prefs) &&
+    Object.values(checks).every((c) => c.pass);
+
+  return {
+    ok: allPassed,
+    unlocked: true,
+    profileDir,
+    localStateExists: Boolean(localState),
+    preferencesExists: Boolean(prefs),
+    checks,
+  };
+}
+
+export async function getDaemonStatus({ engine = null } = {}) {
+  const resolvedEngine = getBrowserEngine(engine);
+  const profileDir = getProfileDir(resolvedEngine);
+  const state = readDaemonState(resolvedEngine);
+
   if (state && state.port) {
+    const ownership = verifyPortOwnership(state.port, [state.pid, state.listeningPid]);
+    if (!ownership.ok) {
+      return {
+        running: false,
+        engine: resolvedEngine,
+        port: state.port,
+        portConflict: true,
+        code: ownership.code,
+        foreignPid: ownership.listeningPid,
+        profileDir: state.profileDir || profileDir,
+        profileLockedByExternalProcess: isProfileLocked(profileDir),
+      };
+    }
+
     const version = await probeCdp(state.port, 1200);
     if (version) {
       return {
         running: true,
+        engine: resolvedEngine,
         port: state.port,
         pid: state.pid,
+        listeningPid: ownership.listeningPid || state.listeningPid || state.pid || null,
         headless: state.headless !== false,
-        profileDir: state.profileDir || getBraveProfileDir(),
+        disableQuic: Boolean(state.disableQuic),
+        profileDir: state.profileDir || profileDir,
         browserVersion: version.Browser,
         userAgent: version['User-Agent'] || null,
         webSocketDebuggerUrl: version.webSocketDebuggerUrl,
@@ -335,37 +673,83 @@ export async function getDaemonStatus() {
       };
     }
   }
-  // Fallback probe on default port in case state file was cleared
-  const fallbackVersion = await probeCdp(DEFAULT_CDP_PORT, 800);
+
+  // Fallback probe on engine default port only if no state file exists AND no foreign-ownership mismatch
+  const defaultPort = getDefaultCdpPort(resolvedEngine);
+  const fallbackVersion = await probeCdp(defaultPort, 800);
   if (fallbackVersion) {
-    return {
-      running: true,
-      port: DEFAULT_CDP_PORT,
-      pid: null,
-      headless: true,
-      profileDir: getBraveProfileDir(),
-      browserVersion: fallbackVersion.Browser,
-      userAgent: fallbackVersion['User-Agent'] || null,
-      webSocketDebuggerUrl: fallbackVersion.webSocketDebuggerUrl,
-    };
+    const listening = getListeningPidForPort(defaultPort);
+    // If another engine's state file explicitly owns this port, do NOT claim it
+    const otherEngine = resolvedEngine === 'chrome' ? 'brave' : 'chrome';
+    const otherState = readDaemonState(otherEngine);
+    const ownedByOtherEngine =
+      otherState &&
+      otherState.port === defaultPort &&
+      listening.pid &&
+      (listening.pid === otherState.pid || listening.pid === otherState.listeningPid);
+    if (!ownedByOtherEngine) {
+      // Without a matching state file on Windows, treat an unknown listener on defaultPort as foreign
+      if (listening.supported && listening.owned && listening.pid && !state) {
+        return {
+          running: false,
+          engine: resolvedEngine,
+          port: defaultPort,
+          portConflict: true,
+          code: 'port_owned_by_foreign_process',
+          foreignPid: listening.pid,
+          profileDir,
+          profileLockedByExternalProcess: isProfileLocked(profileDir),
+        };
+      }
+      return {
+        running: true,
+        engine: resolvedEngine,
+        port: defaultPort,
+        pid: null,
+        listeningPid: listening.pid || null,
+        headless: true,
+        profileDir,
+        browserVersion: fallbackVersion.Browser,
+        userAgent: fallbackVersion['User-Agent'] || null,
+        webSocketDebuggerUrl: fallbackVersion.webSocketDebuggerUrl,
+      };
+    }
   }
+
   return {
     running: false,
-    profileDir: getBraveProfileDir(),
-    profileLockedByExternalProcess: isProfileLocked(),
+    engine: resolvedEngine,
+    profileDir,
+    profileLockedByExternalProcess: isProfileLocked(profileDir),
   };
 }
 
-export async function stopDaemon() {
-  const state = readDaemonState();
-  const status = await getDaemonStatus();
-  const profileDir = status.profileDir || state?.profileDir || getBraveProfileDir();
+export async function stopDaemon({ engine = null } = {}) {
+  scrubLoopbackProxyEnv(process.env);
+  const resolvedEngine = getBrowserEngine(engine);
+  const state = readDaemonState(resolvedEngine);
+  const status = await getDaemonStatus({ engine: resolvedEngine });
+  const profileDir = status.profileDir || state?.profileDir || getProfileDir(resolvedEngine);
   let unlock = { unlocked: false, waitedMs: 0 };
   let sessionPrune = { prunedCount: 0, skippedLocked: true, errors: [] };
 
   try {
+    if (status.portConflict) {
+      // Never terminate or close a foreign process holding our old port
+      return {
+        stopped: false,
+        engine: resolvedEngine,
+        code: status.code,
+        foreignPid: status.foreignPid || null,
+        profileUnlocked: !isProfileLocked(profileDir),
+        unlockWaitMs: 0,
+        sessionsPruned: 0,
+        sessionPruneSkippedLocked: true,
+      };
+    }
+
     if (status.running) {
-      // Try graceful CDP Browser.close first so Brave flushes cookies/profile cleanly!
+      // Try graceful CDP Browser.close first so Chromium flushes cookies/profile cleanly!
       try {
         const browser = await chromium.connectOverCDP(`http://127.0.0.1:${status.port}`);
         await closeOpenPagesBestEffort(browser, { timeoutMs: 2000 }).catch(() => {});
@@ -384,26 +768,33 @@ export async function stopDaemon() {
         await new Promise((r) => setTimeout(r, 200));
       }
 
-      if ((await probeCdp(status.port, 400)) && state?.pid) {
-        killPidTreeWindows(state.pid);
+      const stillUp = await probeCdp(status.port, 400);
+      if (stillUp) {
+        const ownership = verifyPortOwnership(status.port, [state?.pid, state?.listeningPid]);
+        if (ownership.ok && (state?.listeningPid || state?.pid)) {
+          killPidTreeWindows(state.listeningPid || state.pid);
+        }
       }
-    } else if (state?.pid) {
+    } else if (state?.pid && isPidAlive(state.pid)) {
       killPidTreeWindows(state.pid);
     }
   } finally {
-    clearDaemonState();
+    if (!status.portConflict) {
+      clearDaemonState(resolvedEngine);
+    }
     unlock = await waitForProfileUnlock({
       timeoutMs: 2500,
       pollMs: 100,
       isLockedFn: () => isProfileLocked(profileDir),
     });
     sessionPrune = unlock.unlocked
-      ? pruneStaleBraveSessions(profileDir, { isLockedFn: () => isProfileLocked(profileDir) })
+      ? pruneStaleChromiumSessions(profileDir, { isLockedFn: () => isProfileLocked(profileDir) })
       : { prunedCount: 0, skippedLocked: true, errors: [] };
   }
 
   return {
     stopped: true,
+    engine: resolvedEngine,
     profileUnlocked: unlock.unlocked,
     unlockWaitMs: unlock.waitedMs,
     sessionsPruned: sessionPrune.prunedCount,
@@ -411,9 +802,20 @@ export async function stopDaemon() {
   };
 }
 
-export async function ensureHeadlessDaemon({ headless = true, minimized = false, foreground = false } = {}) {
-  ensureDataDirs();
-  const existing = await getDaemonStatus();
+export async function ensureHeadlessDaemon({
+  headless = true,
+  minimized = false,
+  foreground = false,
+  engine = null,
+  disableQuic = null,
+} = {}) {
+  scrubLoopbackProxyEnv(process.env);
+  const resolvedEngine = getBrowserEngine(engine);
+  const displayName = getBrowserDisplayName(resolvedEngine);
+  const effectiveDisableQuic = resolveDisableQuic({ disableQuic, engine: resolvedEngine });
+
+  ensureDataDirs(resolvedEngine);
+  const existing = await getDaemonStatus({ engine: resolvedEngine });
   if (existing.running) {
     if (foreground) {
       await new Promise(() => {});
@@ -423,15 +825,16 @@ export async function ensureHeadlessDaemon({ headless = true, minimized = false,
 
   if (existing.profileLockedByExternalProcess) {
     throw new Error(
-      `The dedicated Brave profile (${getBraveProfileDir()}) is currently open in a visible Brave login window (no CDP port). Please finish signing in and close that Brave window first, then retry.`
+      `The dedicated ${displayName} profile (${getProfileDir(resolvedEngine)}) is currently open in a visible login window (no CDP port). Please finish signing in and close that ${displayName} window first, then retry.`
     );
   }
 
-  const bravePath = findBraveExecutable();
-  const profileDir = getBraveProfileDir();
+  const browserPath = findBrowserExecutable(resolvedEngine);
+  const profileDir = getProfileDir(resolvedEngine);
   // BUG-014: Clear stale restored windows/tabs on cold start (profile confirmed unlocked)
-  pruneStaleBraveSessions(profileDir, { isLockedFn: () => isProfileLocked(profileDir) });
-  const port = await findFreePort(DEFAULT_CDP_PORT);
+  pruneStaleChromiumSessions(profileDir, { isLockedFn: () => isProfileLocked(profileDir) });
+  const preferredPort = existing.portConflict ? 0 : getDefaultCdpPort(resolvedEngine);
+  const port = await findFreePort(preferredPort);
 
   const args = [
     `--user-data-dir=${profileDir}`,
@@ -448,6 +851,10 @@ export async function ensureHeadlessDaemon({ headless = true, minimized = false,
     '--disable-backgrounding-occluded-windows',
   ];
 
+  if (effectiveDisableQuic) {
+    args.push('--disable-quic');
+  }
+
   if (headless && !minimized) {
     args.push('--headless=new');
   } else if (minimized) {
@@ -458,14 +865,15 @@ export async function ensureHeadlessDaemon({ headless = true, minimized = false,
   let child = null;
   let childPid;
   if (foreground) {
-    child = spawn(bravePath, args, {
+    child = spawn(browserPath, args, {
       detached: false,
       stdio: 'ignore',
       windowsHide: headless && !minimized,
+      env: buildCleanLocalEnv(),
     });
     childPid = child.pid;
   } else {
-    const started = spawnDetachedProcess(bravePath, args, {
+    const started = spawnDetachedProcess(browserPath, args, {
       windowsHide: headless && !minimized,
     });
     childPid = started.pid;
@@ -482,22 +890,29 @@ export async function ensureHeadlessDaemon({ headless = true, minimized = false,
   if (!version) {
     killPidTreeWindows(childPid);
     throw new Error(
-      `Failed to start Brave CDP daemon on 127.0.0.1:${port} using ${bravePath}. Verify Brave is not holding a lock on ${profileDir}.`
+      `Failed to start ${displayName} CDP daemon on 127.0.0.1:${port} using ${browserPath}. Verify ${displayName} is not holding a lock on ${profileDir}.`
     );
   }
 
+  const listening = getListeningPidForPort(port);
+  const listeningPid = listening.owned && listening.pid ? listening.pid : childPid;
+
   const state = {
+    engine: resolvedEngine,
     pid: childPid,
+    listeningPid,
     port,
     headless: headless && !minimized,
     minimized: !!minimized,
-    bravePath,
+    disableQuic: effectiveDisableQuic,
+    browserPath,
+    bravePath: resolvedEngine === 'brave' ? browserPath : undefined,
     profileDir,
     browserVersion: version.Browser,
     userAgent: version['User-Agent'] || null,
     startedAt: new Date().toISOString(),
   };
-  writeDaemonState(state);
+  writeDaemonState(state, resolvedEngine);
 
   if (foreground) {
     console.log(JSON.stringify({ running: true, foreground: true, ...state }));
@@ -505,8 +920,8 @@ export async function ensureHeadlessDaemon({ headless = true, minimized = false,
       child.on('exit', resolve);
       child.on('error', resolve);
     });
-    clearDaemonState();
-    return { running: false, exited: true };
+    clearDaemonState(resolvedEngine);
+    return { running: false, exited: true, engine: resolvedEngine };
   }
 
   return {
@@ -516,45 +931,67 @@ export async function ensureHeadlessDaemon({ headless = true, minimized = false,
   };
 }
 
-export async function connectGeminiBrowser({ headless = true } = {}) {
-  const daemon = await ensureHeadlessDaemon({ headless });
+export async function connectGeminiBrowser({
+  headless = true,
+  engine = null,
+  disableQuic = null,
+} = {}) {
+  scrubLoopbackProxyEnv(process.env);
+  const resolvedEngine = getBrowserEngine(engine);
+  const daemon = await ensureHeadlessDaemon({
+    headless,
+    engine: resolvedEngine,
+    disableQuic,
+  });
   const browser = await chromium.connectOverCDP(`http://127.0.0.1:${daemon.port}`);
   const contexts = browser.contexts();
   const context = contexts[0] || (await browser.newContext({ viewport: { width: 1366, height: 900 } }));
-  const clientHints = await applyHeadlessClientHintsOverride(context, daemon);
+  const clientHints = await applyHeadlessClientHintsOverride(context, daemon, {
+    engine: resolvedEngine,
+  });
+  const lifecycleGuards = await applyPageLifecycleGuards(context);
 
   return {
     daemon,
     browser,
     context,
     async disconnect() {
+      lifecycleGuards.cleanup();
       clientHints.cleanup();
-      // Closing a connectOverCDP handle disconnects Playwright without killing the Brave daemon
+      // Closing a connectOverCDP handle disconnects Playwright without killing the Chromium daemon
       await browser.close().catch(() => {});
     },
   };
 }
 
-export async function launchInteractiveLogin({ detach = true, url = 'https://gemini.google.com/app' } = {}) {
-  ensureDataDirs();
-  // Stop headless daemon first (and wait for Windows lockfile release) so Brave opens cleanly
-  await stopDaemon();
+export async function launchInteractiveLogin({
+  detach = true,
+  url = 'https://gemini.google.com/app',
+  engine = null,
+} = {}) {
+  const resolvedEngine = getBrowserEngine(engine);
+  const displayName = getBrowserDisplayName(resolvedEngine);
+  const profileDir = getProfileDir(resolvedEngine);
 
-  if (isProfileLocked()) {
+  ensureDataDirs(resolvedEngine);
+  // Stop headless daemon first (and wait for Windows lockfile release) so browser opens cleanly
+  await stopDaemon({ engine: resolvedEngine });
+
+  if (isProfileLocked(profileDir)) {
     return {
       launched: false,
       alreadyOpen: true,
-      profileDir: getBraveProfileDir(),
-      message: 'Dedicated Brave profile is already open in a visible window. Finish signing in and close it when done.',
+      engine: resolvedEngine,
+      profileDir,
+      message: `Dedicated ${displayName} profile is already open in a visible window. Finish signing in and close it when done.`,
     };
   }
 
-  const bravePath = findBraveExecutable();
-  const profileDir = getBraveProfileDir();
+  const browserPath = findBrowserExecutable(resolvedEngine);
   // BUG-014: Clear stale restored windows/tabs before opening visible login window
-  pruneStaleBraveSessions(profileDir, { isLockedFn: () => isProfileLocked(profileDir) });
+  pruneStaleChromiumSessions(profileDir, { isLockedFn: () => isProfileLocked(profileDir) });
 
-  // Launch genuine Brave with ZERO Playwright/automation flags so Google Sign-In succeeds cleanly
+  // Launch genuine browser with ZERO Playwright/automation flags so Google Sign-In succeeds cleanly
   const args = [
     `--user-data-dir=${profileDir}`,
     '--no-first-run',
@@ -565,18 +1002,21 @@ export async function launchInteractiveLogin({ detach = true, url = 'https://gem
     url,
   ];
 
-  const child = spawn(bravePath, args, {
+  const child = spawn(browserPath, args, {
     detached: detach,
     stdio: 'ignore',
     windowsHide: false,
+    env: buildCleanLocalEnv(),
   });
 
   if (detach) {
     child.unref();
     return {
       launched: true,
+      engine: resolvedEngine,
       pid: child.pid,
-      bravePath,
+      browserPath,
+      bravePath: resolvedEngine === 'brave' ? browserPath : undefined,
       profileDir,
       url,
     };
@@ -590,7 +1030,9 @@ export async function launchInteractiveLogin({ detach = true, url = 'https://gem
   return {
     launched: true,
     closed: true,
-    bravePath,
+    engine: resolvedEngine,
+    browserPath,
+    bravePath: resolvedEngine === 'brave' ? browserPath : undefined,
     profileDir,
     url,
   };
